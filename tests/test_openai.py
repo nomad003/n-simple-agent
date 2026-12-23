@@ -16,8 +16,10 @@ from agent_runtime import (
     AgentRuntime,
     MessageAdded,
     ModelProtocolError,
+    PendingApproval,
     Plugin,
     Reply,
+    Session,
     SystemMessage,
     TextDelta,
     Tool,
@@ -158,6 +160,33 @@ class OpenAIChatTests(IsolatedAsyncioTestCase):
         self.execute.assert_awaited_once_with(request.call.arguments)
         call = self.requests[1]["messages"][1]["tool_calls"][0]
         self.assertEqual(json.loads(call["function"]["arguments"]), expected)
+
+    async def test_session_resume_sends_a_paired_call_and_never_repeats_the_proposal(self):
+        session = Session()
+        tool = Tool(self.tool.spec, self.execute, ToolPermission.REQUIRE_APPROVAL)
+        plugin = Plugin("approval", tools=(tool,))
+        model = OpenAIChatModel(self.client, "demo")
+        self.enqueue(choice({"content": "previous"}, "stop"), DONE)
+        self.enqueue(
+            tool_delta('{"argument":"abc"}', name="length", id="id1"),
+            choice({}, "tool_calls"), DONE,
+        )
+        self.enqueue(choice({"content": "done"}, "stop"), DONE)
+        runtime = AgentRuntime(model, plugins=[plugin], max_steps=2)
+        await runtime.run("first", session=session)
+        pending = await runtime.run("second", session=session)
+        self.assertIsInstance(pending, PendingApproval)
+        self.execute.assert_not_awaited()
+        resumed = AgentRuntime(model, plugins=[plugin], approve_tool=lambda _: True)
+        self.assertEqual(await resumed.run(pending, session=session), Reply("done"))
+        self.assertEqual(len(self.requests), 3)
+        final = self.requests[-1]
+        self.assertNotIn("tools", final)
+        self.assertEqual([m["role"] for m in final["messages"]], [
+            "user", "assistant", "user", "assistant", "tool",
+        ])
+        self.assertEqual(final["messages"][-1]["tool_call_id"], "id1")
+        self.execute.assert_awaited_once_with("abc")
 
     async def test_before_model_system_messages_are_wire_only_and_step_local(self):
         self.enqueue(

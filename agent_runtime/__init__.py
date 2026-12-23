@@ -26,6 +26,15 @@ from .events import (
 from .loop import StepLimitExceeded
 from .plugins import Plugin, PluginContext
 from .runtime import AgentRuntime
+from .session import (
+    PendingApproval,
+    Session,
+    SessionConflict,
+    SessionCorrupt,
+    SessionEntry,
+    SessionTurn,
+    TurnStatus,
+)
 from .tools import (
     Tool,
     ToolApprovalRequired,
@@ -39,10 +48,11 @@ from .tools import (
 
 __all__ = [
     "AgentRuntime", "BeforeModel", "Event", "Message", "MessageAdded", "Model", "ModelContext",
-    "ModelOutput", "ModelProtocolError", "Observer", "Plugin", "PluginContext", "Reply",
-    "RunEnded", "RunStarted", "StepLimitExceeded", "StreamingModel", "SystemMessage",
+    "ModelOutput", "ModelProtocolError", "Observer", "PendingApproval", "Plugin", "PluginContext",
+    "Reply", "RunEnded", "RunStarted", "Session", "SessionConflict", "SessionCorrupt",
+    "SessionEntry", "SessionTurn", "StepLimitExceeded", "StreamingModel", "SystemMessage",
     "TextChunk", "TextDelta", "Tool",
     "ToolApprovalRequested", "ToolApprovalRequired", "ToolApprover", "ToolArguments",
     "ToolCall", "ToolDenied", "ToolPermission", "ToolPolicy", "ToolResult", "ToolSpec",
-    "UserMessage",
+    "TurnStatus", "UserMessage",
 ]

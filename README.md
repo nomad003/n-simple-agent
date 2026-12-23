@@ -1,6 +1,6 @@
 # ai-agent-runtime-next
 
-从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 04 步：插件生命周期、类型化订阅和受控模型上下文。内核、离线示例和基础测试只需标准库。
+从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 05 步：可选会话、分支历史、事件日志和审批恢复。内核、离线示例和基础测试只需标准库。
 
 ## 运行
 
@@ -10,12 +10,14 @@
 python -m examples.demo
 python -m examples.approval
 python -m examples.plugins
+python -m examples.session
 python -m unittest discover -s tests -v
 ```
 
 - `examples.demo`：离线模型先请求 `length`，工具返回 `6`，第二步模型分两段输出 `字符数：` 和 `6`。
 - `examples.approval`：确认是否添加一条内存笔记。输入 `y` 执行一次，其他输入或 EOF 拒绝。不会写入磁盘。
 - `examples.plugins`：连续执行三次，分别观察请求插件释放、临时插件卸载和运行时关闭。
+- `examples.session`：在临时文件中创建分支、暂停并关闭会话，重新打开后输入 `y` 批准，或输入 `n` 拒绝。示例退出后删除临时目录。
 - 没有安装可选依赖时，只有 HTTP 适配器测试会跳过。
 
 ## 一个循环，两种消费方式
@@ -50,6 +52,70 @@ asyncio.run(main())
 - 兼容第 01 步仅提供 `Model.complete()` 的模型，不伪造增量；两种接口同时存在时优先使用流式接口。
 - `TextDelta(run_id, step, text)` 是第 `step` 步（从 1 开始）的临时预览，不进入消息历史。工具调用前也可能有预览。最终答案只认 `MessageAdded(Reply)`，不拼接所有步骤的增量。
 - 流按需拉取，不启动后台生产任务。插件与调用端依次看到相同的事件。失败时发送 `RunEnded(failed, error_type)`，继续迭代会抛出原异常。任务取消原样传播；提前退出请用 `aclosing`，已启动的流会关闭上游并通知插件，已交付最终回复则仍记为完成。关闭不能撤销已经执行的工具。
+
+## Session：把完整记录和模型输入分开
+
+不传 `session` 时，每次请求仍然独立。传入同一个 `Session()` 即可连续对话；需要跨进程保存时，用 `async with Session.open(path)` 代替。`run` 和 `stream` 都支持 `session=`，不需要挂载日志插件。
+
+```python
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from agent_runtime import AgentRuntime, Session
+from examples.session import LocalModel
+
+
+async def main(path):
+    async with Session.open(path, context_turns=2) as s, AgentRuntime(LocalModel()) as agent:
+        await agent.run("方案 A", session=s)
+        base = s.head
+        await agent.run("继续完善 A", session=s)
+        await s.fork("alternative", from_turn=base)
+        await agent.run("改试方案 B", session=s)
+        print(s.branch, s.history)  # 共同起点 + B，不含「继续完善 A」
+        await s.checkout("main")
+        print(s.branches)          # 分支名 → 最后一个已完成的 run_id
+
+    async with Session.open(path) as restored:
+        print(restored.branch, restored.history)  # main，保留原方案 A
+        await restored.rewind(base)               # 仅移动 main 的指针
+
+
+with TemporaryDirectory() as directory:
+    asyncio.run(main(Path(directory) / "demo.jsonl"))
+```
+
+| 视图 / 操作 | 语义 |
+| --- | --- |
+| `session_id`、`entries` | 稳定会话 ID 与只读日志；包含所有分支、不完整尝试和分支操作。 |
+| `turns[run_id]` | 一轮的父节点、消息和状态。只有 `completed` 会推进分支头。 |
+| `history` | 当前分支从根到头的已完成消息，不包含失败草稿、`TextDelta`、临时系统提示或审批通知。 |
+| `context` | 下一次模型输入的历史前缀。`context_turns=N` 只取最近 N 个完整轮次，不拆工具调用和结果；`0` 不带历史，默认不截断。重新打开时可以改变此设置，不改日志。 |
+| `await s.fork(name, from_turn=...)` | 创建并切换分支。默认从当前头开始，也能从任一已完成轮次重新建立分支。 |
+| `await s.checkout(name)` / `await s.rewind(run_id)` | 切换已有分支 / 回到当前分支的祖先；`rewind(None)` 回到空根。不会物理删除历史或撤销外部操作。 |
+
+### 等待审批和重启
+
+传入会话且没有 `approve_tool` 时，需要审批的工具会暂停：`run()` 返回 `PendingApproval`，`stream()` 发出 `ToolApprovalRequested` 后以 `RunEnded(status="waiting_approval")` 结束。**暂停不等于授权。** 文件重放不会调用模型、工具或插件。用相同的工具及策略重新组装 Runtime，再显式续接：
+
+```python
+async with Session.open(path) as session:
+    pending = session.pending
+    if pending is not None:
+        # confirm 由宿主实现，展示实际工具与参数，只有明确的 True 才能执行。
+        async with AgentRuntime(model, plugins=plugins, approve_tool=confirm) as runtime:
+            result = await runtime.run(pending, session=session)
+        # 若只想放弃，可改为 await session.reject(pending)，无需启动 Runtime。
+```
+
+续接沿用原 `run_id`、已用步数和调用 ID，重新检查日志中的工具名、参数、`ToolSpec`、`Tool.version` 和当前权限策略。工具实现语义改变时，宿主应递增 `version`（默认 `"1"`）。不能用新参数替换原提案，不能复用已消费的审批。等待期间不能插入新轮次或移动分支；取消等待会保留尚未消费的提案。完整示例见 [examples/session.py](examples/session.py)。
+
+### 持久化与故障边界
+
+- 一个会话一个 UTF-8 JSONL 文件，版本为 `v=1`。每条事实先校验，再追加并 `fsync`，最后应用到内存。最终回复和分支头由一条 `turn.completed` 同时提交，之后才交付 `MessageAdded(Reply)`。普通事件订阅者不参与提交。
+- `approval.requested` 先于审批通知写入，`approval.claimed` 或 `tool.started` 先于实际调用写入。重启时，只有未消费的审批可继续。其他未完成轮次记为 `interrupted`，不会自动重试。执行标记和外部操作不是同一个事务，**不保证外部副作用恰好一次**；结果不明时须由宿主核对，工具自行处理幂等性。
+- 打开时验证版本、连续序号和状态转换。有效日志后的残缺尾行会截断；完整但缺换行的记录保留并补齐换行。完整行损坏或非法转换抛 `SessionCorrupt`。写入异常或写入中取消后，不复用可能失真的会话，应关闭并重新打开。
+- 面向单事件循环和本地文件系统。同一文件独占打开，同一会话同时只允许一个写操作，冲突抛 `SessionConflict`。请在文件作用域内消费完或显式关闭流。日志明文包含消息、工具参数和结果；路径、访问控制与保留策略由宿主管理，不要加载不可信的文件。
 
 ## 插件：生命周期与行为边界
 
@@ -137,8 +203,8 @@ def build_runtime(model, confirm):
 
 1. `Tool.permission` 默认 `ALLOW`，用于已信任的低风险工具。写入类工具应显式指定 `permission=ToolPermission.REQUIRE_APPROVAL`。静态 `DENY` 不向模型暴露，运行时也拒绝执行。
 2. `Plugin.tool_policy(call)` 可同步或异步，按注册顺序检查，`DENY > REQUIRE_APPROVAL > ALLOW`。任何策略只能收紧权限，遇到拒绝即停止。策略异常或返回值类型错误时不执行。动态策略在参数校验后运行，不改变工具发现结果。
-3. 需要审批时先发出只读 `ToolApprovalRequested(run_id, call)`，下次拉取才调用宿主的 `approve_tool(request)`。只有明确返回 `True` 才能执行；监听器的返回值无效。拒绝抛出 `ToolDenied`，缺少审批器抛出 `ToolApprovalRequired`，失败按现有 `RunEnded(failed)` 协议报告。审批事件不写入模型历史。
-4. 本步只在当前进程、当前运行内等待审批。宿主应按 `run_id + call.call_id` 关联用户决定，展示实际工具及参数，不要用模型文本代替批准。取消等待或在请求事件处关闭流不会启动工具。没有跨重启恢复、跨运行去重或已执行操作回滚。
+3. 需要审批时先发出只读 `ToolApprovalRequested(run_id, call)`，下次拉取才调用宿主的 `approve_tool(request)`。只有明确返回 `True` 才能执行；监听器的返回值无效。拒绝抛出 `ToolDenied`。没有审批器时，无会话的请求抛 `ToolApprovalRequired`，带会话的请求暂停等待续接。
+4. 宿主应按 `run_id + call.call_id` 关联用户决定，展示实际工具及参数，不要用模型文本代替批准。取消等待或在请求事件处关闭流不会启动工具。
 
 ## 可选：OpenAI 兼容模型
 
@@ -174,7 +240,11 @@ Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
 | --- | --- |
 | `agent_runtime/contracts.py` | 模型接口、消息值、工具描述和执行函数的类型 |
 | `agent_runtime/model.py` | 合并本轮附加上下文，归一化两种模型接口，校验单步流和最终动作 |
-| `agent_runtime/loop.py` | 维护单次历史和步数预算，协调模型与工具 |
+| `agent_runtime/loop.py` | 接收准备好的消息和步数预算；普通调用与审批续接共用模型和工具循环 |
+| `agent_runtime/session/log.py` | 内存日志、文件锁、追加写、尾行修复和读取 |
+| `agent_runtime/session/state.py` | 校验并重放分支树、轮次和待审批状态 |
+| `agent_runtime/session/session.py` | 会话公共操作、只读视图、独占写入和重启恢复 |
+| `agent_runtime/session/turn.py` | 绑定当前轮次及工具执行前的持久化检查点 |
 | `agent_runtime/tools/registry.py` | 每个插件作用域的工具绑定和可见定义 |
 | `agent_runtime/tools/schema.py` | 生成和校验参数契约，冻结 JSON 值 |
 | `agent_runtime/tools/permissions.py` | 合并权限策略，检查宿主决定 |
@@ -193,8 +263,8 @@ Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
 
 ## 后续顺序（尚未实现）
 
-1. 第 05 步：Session 会话、事件日志、恢复与重放。持久化以执行结果为准，不能依赖观察者成功。
-2. 上下文管理与 Chat 编排。Trace 和 UI 不作为业务数据源。
+1. 第 06 步：Context 上下文预算、裁剪与摘要，不破坏原始会话历史。
+2. Chat 请求编排。Trace 和 UI 不作为业务数据源。
 3. 接入 CLI、HTTP/SSE，并用旧项目的行为用例做对照。每步先有独立验收，不预建空模块。
 
 设计参考：[Pi 的执行循环与扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md)、[DeepSeek Harness 的插件组合与作用域](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)。这里只采用单循环和显式组合，不复制完整框架。

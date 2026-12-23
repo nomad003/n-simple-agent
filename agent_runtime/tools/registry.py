@@ -17,6 +17,7 @@ class Tool(Generic[_Input]):
     spec: ToolSpec
     execute: Callable[[_Input], Awaitable[str]]
     permission: ToolPermission = ToolPermission.ALLOW
+    version: str = "1"  # Bump when the meaning of a persisted proposal changes.
 
 
 class ToolRegistry:
@@ -32,6 +33,8 @@ class ToolRegistry:
                 raise TypeError("tool requires a callable executor")
             if not isinstance(tool.permission, ToolPermission):
                 raise TypeError("tool permission must be a ToolPermission")
+            if not isinstance(tool.version, str) or not tool.version.strip():
+                raise ValueError("tool version must be non-empty text")
             if name in entries:
                 raise ValueError(f"duplicate tool: {name}")
             entries[name] = tool

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Protocol, TypeAlias, runtime_checkable
 
 from .tools import Tool, ToolArguments, ToolSpec
-from .tools.schema import freeze_object, json_object
+from .values import freeze_object, json_object
 
 __all__ = [
     "BeforeModel", "Message", "Model", "ModelContext", "ModelOutput", "ModelProtocolError",

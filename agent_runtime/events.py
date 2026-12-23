@@ -39,7 +39,7 @@ class ToolApprovalRequested:
 @dataclass(frozen=True, slots=True)
 class RunEnded:
     run_id: str
-    status: Literal["completed", "failed", "cancelled"]
+    status: Literal["completed", "failed", "cancelled", "waiting_approval"]
     error_type: str = ""
 
 
