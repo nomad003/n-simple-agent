@@ -11,6 +11,7 @@ import httpx
 from httpx_sse import aconnect_sse
 
 from agent_runtime import (
+    ContextNote,
     Message,
     ModelOutput,
     ModelProtocolError,
@@ -27,6 +28,9 @@ from agent_runtime import (
 def _message(message: Message) -> dict[str, Any]:
     if isinstance(message, SystemMessage):
         return {"role": "system", "content": message.text}
+    if isinstance(message, ContextNote):
+        # Never promote retrieved data or summaries to the system role.
+        return {"role": "user", "content": message.render()}
     if isinstance(message, UserMessage):
         return {"role": "user", "content": message.text}
     if isinstance(message, Reply):

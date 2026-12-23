@@ -1,6 +1,6 @@
 # ai-agent-runtime-next
 
-从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 05 步：可选会话、分支历史、事件日志和审批恢复。内核、离线示例和基础测试只需标准库。
+从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 06 步：按模型调用组装上下文、分配输入预算、裁剪历史和生成可选摘要。内核、离线示例和基础测试只需标准库。
 
 ## 运行
 
@@ -11,6 +11,7 @@ python -m examples.demo
 python -m examples.approval
 python -m examples.plugins
 python -m examples.session
+python -m examples.context
 python -m unittest discover -s tests -v
 ```
 
@@ -18,6 +19,7 @@ python -m unittest discover -s tests -v
 - `examples.approval`：确认是否添加一条内存笔记。输入 `y` 执行一次，其他输入或 EOF 拒绝。不会写入磁盘。
 - `examples.plugins`：连续执行三次，分别观察请求插件释放、临时插件卸载和运行时关闭。
 - `examples.session`：在临时文件中创建分支、暂停并关闭会话，重新打开后输入 `y` 批准，或输入 `n` 拒绝。示例退出后删除临时目录。
+- `examples.context`：比较第 5 次请求的实际模型输入和会话记录，查看历史裁剪、摘要与插件资料占用的预算。
 - 没有安装可选依赖时，只有 HTTP 适配器测试会跳过。
 
 ## 一个循环，两种消费方式
@@ -52,6 +54,52 @@ asyncio.run(main())
 - 兼容第 01 步仅提供 `Model.complete()` 的模型，不伪造增量；两种接口同时存在时优先使用流式接口。
 - `TextDelta(run_id, step, text)` 是第 `step` 步（从 1 开始）的临时预览，不进入消息历史。工具调用前也可能有预览。最终答案只认 `MessageAdded(Reply)`，不拼接所有步骤的增量。
 - 流按需拉取，不启动后台生产任务。插件与调用端依次看到相同的事件。失败时发送 `RunEnded(failed, error_type)`，继续迭代会抛出原异常。任务取消原样传播；提前退出请用 `aclosing`，已启动的流会关闭上游并通知插件，已交付最终回复则仍记为完成。关闭不能撤销已经执行的工具。
+
+## Context：决定本次模型调用能看到什么
+
+`Session` 保留原始记录。`ContextBuilder` 在**每次调用模型前**重新组装一份只读输入，普通模型、流式模型和工具执行后的下一步走同一条路径。未配置 `budget` 时，不裁剪、不执行摘要、不额外发送预算事件。
+
+```python
+import asyncio
+from agent_runtime import (
+    AgentRuntime, ContextBudget, ContextBuilder, ContextNote, ContextPrepared,
+    Plugin, Session, SystemMessage, extractive_summary,
+)
+from examples.context import PreviewModel
+
+
+async def main():
+    context = ContextBuilder(
+        system=(SystemMessage("用中文简洁回答。"),),
+        budget=ContextBudget(
+            window_tokens=8192,
+            reserved_output_tokens=1024,
+            safety_margin_tokens=256,
+            max_tool_result_tokens=512,
+            max_summary_tokens=256,
+        ),
+        summarize=extractive_summary,
+    )
+    # 只给这次请求提供参考资料，不能替换系统指令、工具定义或用户消息。
+    reference = Plugin("project", before_model=lambda _: ContextNote("项目名：云雀", priority=5))
+    async with AgentRuntime(PreviewModel(), context=context) as agent:
+        async for event in agent.stream("汇总进展", session=Session(), plugins=[reference]):
+            if isinstance(event, ContextPrepared):
+                print(event.input_tokens, event.input_limit, event.dropped_turns)
+
+
+asyncio.run(main())
+```
+
+**预算和优先级**
+
+1. 输入上限为 `window_tokens - reserved_output_tokens - safety_margin_tokens`。上例可用 **6912**。内置 `estimate_tokens` 按 UTF-8 字节数除以 3 向上取整，每条消息或工具定义另计 4 个单位。名称、描述、参数 schema、调用 ID、调用参数和参考资料标签均计入。可传入同步 `count_tokens(text) -> int` 替换文本计数。这里是输入估算，不是服务商实际用量；预留输出空间不会设置服务商生成长度。
+2. 保留宿主与插件的 `SystemMessage`、本步可见的工具定义、当前请求和当前轮所有调用及结果配对。`max_tool_result_tokens` 可限制每条结果正文；仍超限时先缩短当前轮较早的结果，用 `…` 明示。调用 ID、参数和用户输入不截断。如果还是放不下，抛出 `ContextOverflow`，不发起该次模型请求。不会撤销已执行的工具。
+3. 能放下时优先保护最近一个完整历史轮次。其余空间按 `ContextNote.priority` 从高到低接纳可放下的参考资料，同优先级按注册顺序。之后从近到远保留连续的完整轮次，不跳过中间轮次，不拆散 `ToolCall` / `ToolResult`。`Session(context_turns=N)` 在此之前已限定候选历史，不会从其他分支或窗口外取资料。
+4. 只有历史需要裁剪且配置了 `summarize` 才会尝试摘要。`extractive_summary` 是本地摘录，不发网络请求，不摘录工具参数和结果。也可传入同步或异步 `summarize(omitted_messages, max_tokens) -> str | None`。输入是预留摘要空间后被移除的完整历史，工具正文受单条上限约束。`max_summary_tokens` 包含标签，`0` 禁用。摘要返回空值、没有可用空间或执行异常时，回退到不带摘要的最长历史后缀；取消继续传播，非法返回类型会报错。
+5. `ContextPrepared` 是调用模型前的只读统计事件，含 `step`、估算用量、工具定义开销、保留和省略的轮数、未选资料数、缩短的结果数、摘要开销和失败标记，不含正文。可通过 `ctx.on(ContextPrepared, handler)` 订阅。`await context.build(ModelContext(...))` 也可直接预览 `ContextPlan`，不执行模型或工具。
+
+系统指令与参考资料分开：`ContextNote` 和摘要在 OpenAI 适配器中作为带参考标记的 `user` 内容发送，不提升为 `system`。这不是安全沙箱。摘要、参考资料和缩短的工具结果都是临时投影；插件钩子看到的是裁剪前的只读窗口，日志、原始工具结果和审批参数不变。
 
 ## Session：把完整记录和模型输入分开
 
@@ -90,7 +138,7 @@ with TemporaryDirectory() as directory:
 | `session_id`、`entries` | 稳定会话 ID 与只读日志；包含所有分支、不完整尝试和分支操作。 |
 | `turns[run_id]` | 一轮的父节点、消息和状态。只有 `completed` 会推进分支头。 |
 | `history` | 当前分支从根到头的已完成消息，不包含失败草稿、`TextDelta`、临时系统提示或审批通知。 |
-| `context` | 下一次模型输入的历史前缀。`context_turns=N` 只取最近 N 个完整轮次，不拆工具调用和结果；`0` 不带历史，默认不截断。重新打开时可以改变此设置，不改日志。 |
+| `context` | 送入 `ContextBuilder` 的候选历史。`context_turns=N` 只取最近 N 个完整轮次，不拆工具调用和结果；`0` 不带历史，默认不截断。重新打开时可以改变此设置，不改日志。 |
 | `await s.fork(name, from_turn=...)` | 创建并切换分支。默认从当前头开始，也能从任一已完成轮次重新建立分支。 |
 | `await s.checkout(name)` / `await s.rewind(run_id)` | 切换已有分支 / 回到当前分支的祖先；`rewind(None)` 回到空根。不会物理删除历史或撤销外部操作。 |
 
@@ -154,7 +202,7 @@ asyncio.run(main())
 
 - **顺序与隔离**：在同一事件循环内，先构造器插件，再按挂载生效顺序，最后是请求插件。流在首次拉取时开始激活，已固定的工具、策略、订阅和钩子不随卸载改变。共享状态由插件自行保证并发安全；每次请求的独立状态可放在请求插件的 `setup` 闭包里。
 - **只读观察**：`ctx.on(RunEnded, handler)` 仅接收指定类型。原有 `Plugin.on_event` 仍接收全部事件。同步、按注册顺序执行，返回值无效，异常记录后继续；慢 I/O 应自行排队。监听、钩子和释放回调只能在 `setup` 期间注册，随作用域自动注销。
-- **模型前置钩子**：`Plugin.before_model` 或 `ctx.before_model(hook)` 可同步或异步。每次调用模型前，所有钩子依次收到同一份只读 `ModelContext(run_id, step, messages, tools)`，只允许返回 `SystemMessage` 或 `None`。返回的系统消息按顺序前置到本次模型输入，不进入 `MessageAdded`、不累加到下步历史。仅用于可信指令，不要把外部原文提升为系统消息。钩子异常或返回非法值会在调用模型前终止运行。工具权限和审批仍走独立管道。
+- **模型前置钩子**：`Plugin.before_model` 或 `ctx.before_model(hook)` 可同步或异步。每次调用模型前，所有钩子依次收到同一份只读 `ModelContext(run_id, step, messages, tools)`，只允许返回可信的 `SystemMessage`、可舍弃的 `ContextNote` 或 `None`。系统指令按注册顺序放在前面，参考资料按优先级选择，两者都不进入 `MessageAdded`，也不累加到下步历史。钩子异常或返回非法值会在调用模型前终止运行。工具权限和审批仍走独立管道。
 - **资源与失败**：初始化失败会逆序清理本次已登记的资源，不产生 `RunStarted`。不要在运行时插件初始化期间重入同一个 Runtime。运行结束时先通知监听者，再逆序释放请求资源，最后向消费端交付 `RunEnded`。普通清理异常记录后继续，不覆盖业务结果。关闭 Runtime 幂等，拒绝新请求，不强行取消已开始的流；宿主仍须消费完或关闭这些流。共享插件有资源时请使用 `async with` 或在 `finally` 中调用 `aclose()`。
 
 ## 工具接入
@@ -226,20 +274,23 @@ python -m examples.openai_chat "请简短介绍一下自己"
 ```text
 Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
                                   │
-             UserMessage → run_loop → ModelExecutor → 模型适配器
+             UserMessage → run_loop → ModelExecutor → ContextBuilder → 模型适配器
                                ▲        │
                                │        ├── TextChunk → TextDelta（仅预览）
                                │        ├── Reply → 最终消息
                                │        └── ToolCall → ToolExecutor
                                └────────── ToolResult ──────┘
 
-事件：RunStarted → (MessageAdded | TextDelta | ToolApprovalRequested)* → RunEnded
+事件：RunStarted → (MessageAdded | ContextPrepared | TextDelta | ToolApprovalRequested)* → RunEnded
 ```
 
 | 文件 | 唯一职责 |
 | --- | --- |
 | `agent_runtime/contracts.py` | 模型接口、消息值、工具描述和执行函数的类型 |
-| `agent_runtime/model.py` | 合并本轮附加上下文，归一化两种模型接口，校验单步流和最终动作 |
+| `agent_runtime/model.py` | 使用本步上下文计划调用模型，归一化增量并校验最终动作 |
+| `agent_runtime/context/builder.py` | 合并系统指令与可选资料，按完整轮次选择历史，生成只读计划和统计 |
+| `agent_runtime/context/budget.py` | 输入预算、文本和工具计数、缩短过大的工具结果 |
+| `agent_runtime/context/summary.py` | 省略历史的可选摘要、离线摘录和错误回退 |
 | `agent_runtime/loop.py` | 接收准备好的消息和步数预算；普通调用与审批续接共用模型和工具循环 |
 | `agent_runtime/session/log.py` | 内存日志、文件锁、追加写、尾行修复和读取 |
 | `agent_runtime/session/state.py` | 校验并重放分支树、轮次和待审批状态 |
@@ -263,8 +314,8 @@ Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
 
 ## 后续顺序（尚未实现）
 
-1. 第 06 步：Context 上下文预算、裁剪与摘要，不破坏原始会话历史。
-2. Chat 请求编排。Trace 和 UI 不作为业务数据源。
+1. 第 07 步：Chat 请求编排。复用 Session、Context 和 Agent，不另起执行循环。
+2. Skills、Memory 等能力插件。Trace 和 UI 不作为业务数据源。
 3. 接入 CLI、HTTP/SSE，并用旧项目的行为用例做对照。每步先有独立验收，不预建空模块。
 
 设计参考：[Pi 的执行循环与扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md)、[DeepSeek Harness 的插件组合与作用域](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)。这里只采用单循环和显式组合，不复制完整框架。

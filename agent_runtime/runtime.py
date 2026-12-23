@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Iterable
 from contextlib import AbstractAsyncContextManager, aclosing
 from typing import Self, overload
 
+from .context import ContextBuilder
 from .contracts import Model, Reply, StreamingModel
 from .events import Event, MessageAdded, RunEnded, RunStarted
 from .loop import run_loop
@@ -26,11 +27,15 @@ class AgentRuntime:
         plugins: Iterable[Plugin] = (),
         max_steps: int = 8,
         approve_tool: ToolApprover | None = None,
+        context: ContextBuilder | None = None,
     ) -> None:
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("max_steps must be a positive integer")
         if approve_tool is not None and not callable(approve_tool):
             raise TypeError("approve_tool must be callable")
+        if context is not None and not isinstance(context, ContextBuilder):
+            raise TypeError("context must be a ContextBuilder")
+        self._context = context or ContextBuilder()
         self._approve_tool = approve_tool
         self._model = model
         self._max_steps = max_steps
@@ -97,7 +102,7 @@ class AgentRuntime:
             async with self._plugins.run(run_id, plugins) as scope:
                 steps = run_loop(
                     turn.messages, run_id=run_id,
-                    model=ModelExecutor(self._model, scope.hooks),
+                    model=ModelExecutor(self._model, scope.hooks, self._context),
                     tools=ToolExecutor(
                         scope.tools, scope.policies, self._approve_tool, turn, turn.prior_calls,
                     ),

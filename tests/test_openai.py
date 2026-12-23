@@ -14,6 +14,10 @@ except ModuleNotFoundError as exc:
 
 from agent_runtime import (
     AgentRuntime,
+    ContextBudget,
+    ContextBuilder,
+    ContextNote,
+    ContextPrepared,
     MessageAdded,
     ModelProtocolError,
     PendingApproval,
@@ -205,6 +209,32 @@ class OpenAIChatTests(IsolatedAsyncioTestCase):
         self.assertFalse(any(
             isinstance(e, MessageAdded) and isinstance(e.message, SystemMessage) for e in events
         ))
+
+    async def test_context_notes_and_summaries_are_not_system_instructions(self):
+        session = Session()
+        self.enqueue(choice({"content": "x" * 2000}, "stop"), DONE)
+        await self.runtime.run("earlier", session=session)
+        self.enqueue(choice({"content": "answer"}, "stop"), DONE)
+        reference = ContextNote("retrieved text")
+        runtime = AgentRuntime(
+            OpenAIChatModel(self.client, "demo"),
+            context=ContextBuilder(
+                ContextBudget(200), system=(SystemMessage("trusted"),),
+                summarize=lambda *_: "earlier content",
+            ),
+            plugins=[Plugin("memory", before_model=lambda _: reference)],
+        )
+        events = [e async for e in runtime.stream("question", session=session)]
+        report = next(e for e in events if isinstance(e, ContextPrepared))
+        self.assertEqual(report.dropped_turns, 1)
+        self.assertGreater(report.summary_tokens, 0)
+        system, summary, note, user = self.requests[-1]["messages"]
+        self.assertEqual(system, {"role": "system", "content": "trusted"})
+        self.assertEqual(summary["role"], "user")
+        self.assertIn("earlier content", summary["content"])
+        self.assertEqual(note, {"role": "user", "content": reference.render()})
+        self.assertEqual(user, {"role": "user", "content": "question"})
+        self.assertEqual(session.history[1].text, "x" * 2000)
 
     async def test_broken_protocol_never_executes_tool_or_returns_a_draft(self):
         call = tool_delta('{"argument":"abc"}', name="length", id="id1")

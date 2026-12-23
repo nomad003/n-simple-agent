@@ -4,8 +4,8 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
-from .contracts import Message, ModelContext, Reply, TextChunk, ToolCall, UserMessage
-from .events import MessageAdded, StepEvent, TextDelta
+from .contracts import Message, ModelContext, Reply, ToolCall, UserMessage
+from .events import MessageAdded, StepEvent
 from .model import ModelExecutor
 from .tools.execution import ToolExecutor
 
@@ -33,13 +33,13 @@ async def run_loop(
             context = ModelContext(run_id, step, tuple(history), available)
             async with aclosing(model.stream(context)) as parts:
                 async for part in parts:
-                    if isinstance(part, TextChunk):
-                        yield TextDelta(run_id, step, part.text)
+                    if isinstance(part, ToolCall):
+                        action = part
                     elif isinstance(part, Reply):
                         yield MessageAdded(run_id, part)
                         return
                     else:
-                        action = part
+                        yield part
         # Resumed and live calls pass through exactly the same executor.
         if not isinstance(action, ToolCall):
             raise TypeError("model step produced no action")

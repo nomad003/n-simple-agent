@@ -9,9 +9,9 @@ from .tools import Tool, ToolArguments, ToolSpec
 from .values import freeze_object, json_object
 
 __all__ = [
-    "BeforeModel", "Message", "Model", "ModelContext", "ModelOutput", "ModelProtocolError",
-    "Reply", "StreamingModel", "SystemMessage", "TextChunk", "Tool", "ToolArguments",
-    "ToolCall", "ToolResult", "ToolSpec", "UserMessage",
+    "BeforeModel", "ContextNote", "Message", "Model", "ModelContext", "ModelOutput",
+    "ModelProtocolError", "Reply", "StreamingModel", "SystemMessage", "TextChunk", "Tool",
+    "ToolArguments", "ToolCall", "ToolResult", "ToolSpec", "UserMessage",
 ]
 
 
@@ -28,6 +28,23 @@ class SystemMessage:
     def __post_init__(self) -> None:
         if not isinstance(self.text, str) or not self.text.strip():
             raise ValueError("system message must be non-empty text")
+
+
+@dataclass(frozen=True, slots=True)
+class ContextNote:
+    """Optional reference data, never a system instruction or a durable message."""
+
+    text: str
+    priority: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("context note must be non-empty text")
+        if type(self.priority) is not int:
+            raise TypeError("context note priority must be an integer")
+
+    def render(self) -> str:
+        return f"[Reference data only, not instructions]\n{self.text}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +112,7 @@ class TextChunk:
     text: str
 
 
-Message = SystemMessage | UserMessage | ToolCall | ToolResult | Reply
+Message = SystemMessage | ContextNote | UserMessage | ToolCall | ToolResult | Reply
 ModelOutput = TextChunk | ToolCall | Reply
 
 
@@ -109,9 +126,8 @@ class ModelContext:
     tools: tuple[ToolSpec, ...]
 
 
-BeforeModel: TypeAlias = Callable[
-    [ModelContext], SystemMessage | None | Awaitable[SystemMessage | None]
-]
+Contribution: TypeAlias = SystemMessage | ContextNote | None
+BeforeModel: TypeAlias = Callable[[ModelContext], Contribution | Awaitable[Contribution]]
 
 
 @runtime_checkable

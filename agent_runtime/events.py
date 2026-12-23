@@ -20,6 +20,23 @@ class MessageAdded:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextPrepared:
+    """One budgeted request. Deliberately contains counts only, not model inputs."""
+
+    run_id: str
+    step: int
+    input_limit: int
+    input_tokens: int
+    tool_schema_tokens: int
+    kept_turns: int
+    dropped_turns: int
+    dropped_notes: int
+    truncated_results: int
+    summary_tokens: int
+    summary_failed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class TextDelta:
     """Live text for one model step, not part of committed history."""
 
@@ -43,6 +60,6 @@ class RunEnded:
     error_type: str = ""
 
 
-StepEvent = MessageAdded | TextDelta | ToolApprovalRequested
+StepEvent = MessageAdded | ContextPrepared | TextDelta | ToolApprovalRequested
 Event = RunStarted | StepEvent | RunEnded
 Observer = Callable[[Event], None]

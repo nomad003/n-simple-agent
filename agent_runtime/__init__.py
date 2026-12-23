@@ -1,6 +1,16 @@
 """Public contracts for hosts, model adapters and plugins."""
+from .context import (
+    ContextBudget,
+    ContextBuilder,
+    ContextOverflow,
+    ContextPlan,
+    Summarizer,
+    estimate_tokens,
+    extractive_summary,
+)
 from .contracts import (
     BeforeModel,
+    ContextNote,
     Message,
     Model,
     ModelContext,
@@ -15,6 +25,7 @@ from .contracts import (
     UserMessage,
 )
 from .events import (
+    ContextPrepared,
     Event,
     MessageAdded,
     Observer,
@@ -47,12 +58,13 @@ from .tools import (
 )
 
 __all__ = [
-    "AgentRuntime", "BeforeModel", "Event", "Message", "MessageAdded", "Model", "ModelContext",
-    "ModelOutput", "ModelProtocolError", "Observer", "PendingApproval", "Plugin", "PluginContext",
-    "Reply", "RunEnded", "RunStarted", "Session", "SessionConflict", "SessionCorrupt",
-    "SessionEntry", "SessionTurn", "StepLimitExceeded", "StreamingModel", "SystemMessage",
-    "TextChunk", "TextDelta", "Tool",
+    "AgentRuntime", "BeforeModel", "ContextBudget", "ContextBuilder", "ContextNote",
+    "ContextOverflow", "ContextPlan", "ContextPrepared", "Event", "Message", "MessageAdded",
+    "Model", "ModelContext", "ModelOutput", "ModelProtocolError", "Observer", "PendingApproval",
+    "Plugin", "PluginContext", "Reply", "RunEnded", "RunStarted", "Session", "SessionConflict",
+    "SessionCorrupt", "SessionEntry", "SessionTurn", "StepLimitExceeded", "StreamingModel",
+    "Summarizer", "SystemMessage", "TextChunk", "TextDelta", "Tool",
     "ToolApprovalRequested", "ToolApprovalRequired", "ToolApprover", "ToolArguments",
     "ToolCall", "ToolDenied", "ToolPermission", "ToolPolicy", "ToolResult", "ToolSpec",
-    "TurnStatus", "UserMessage",
+    "TurnStatus", "UserMessage", "estimate_tokens", "extractive_summary",
 ]
