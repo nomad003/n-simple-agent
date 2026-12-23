@@ -7,16 +7,13 @@ from .contracts import (
     Message,
     Model,
     ModelOutput,
+    ModelProtocolError,
     Reply,
     StreamingModel,
     TextChunk,
     ToolCall,
     ToolSpec,
 )
-
-
-class ModelProtocolError(ValueError):
-    """The model did not provide one well-formed terminal action."""
 
 
 async def stream_step(
@@ -56,8 +53,6 @@ async def stream_step(
             raise ModelProtocolError("tool call requires an id")
         if not isinstance(action.name, str) or not action.name.strip():
             raise ModelProtocolError("tool call requires a name")
-        if not isinstance(action.argument, str):
-            raise ModelProtocolError("tool argument must be text")
     else:
         raise ModelProtocolError("model must return Reply or ToolCall")
     # EOF and cleanup both succeeded. Only now can the loop act on the result.

@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from .contracts import Message
+from .contracts import Message, ToolCall
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,11 +29,20 @@ class TextDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolApprovalRequested:
+    """This exact proposal requires a host decision, not an observer vote."""
+
+    run_id: str
+    call: ToolCall
+
+
+@dataclass(frozen=True, slots=True)
 class RunEnded:
     run_id: str
     status: Literal["completed", "failed", "cancelled"]
     error_type: str = ""
 
 
-Event = RunStarted | MessageAdded | TextDelta | RunEnded
+StepEvent = MessageAdded | TextDelta | ToolApprovalRequested
+Event = RunStarted | StepEvent | RunEnded
 Observer = Callable[[Event], None]

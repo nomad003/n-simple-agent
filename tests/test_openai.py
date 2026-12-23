@@ -20,6 +20,8 @@ from agent_runtime import (
     Reply,
     TextDelta,
     Tool,
+    ToolApprovalRequested,
+    ToolPermission,
     ToolSpec,
 )
 from agent_runtime.providers.openai import OpenAIChatModel
@@ -126,6 +128,36 @@ class OpenAIChatTests(IsolatedAsyncioTestCase):
         self.assertTrue(first.closed and second.closed)
         self.assertFalse(self.client.is_closed)
 
+    async def test_structured_tool_round_trips_schema_arguments_and_host_approval(self):
+        spec = ToolSpec("count", "count items", parameters={
+            "type": "object",
+            "properties": {
+                "names": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer", "minimum": 1},
+            },
+            "required": ["names", "limit"],
+        })
+        tool = Tool(spec, self.execute, ToolPermission.REQUIRE_APPROVAL)
+        approve = AsyncMock(return_value=True)
+        runtime = AgentRuntime(
+            OpenAIChatModel(self.client, "demo"), plugins=[Plugin("counter", (tool,))],
+            approve_tool=approve,
+        )
+        self.enqueue(
+            tool_delta('{"names":["甲",', name="count", id="c1"),
+            tool_delta('"乙"],"limit":2}'), choice({}, "tool_calls"), DONE,
+        )
+        self.enqueue(choice({"content": "done"}, "stop"), DONE)
+        self.assertEqual(await runtime.run("q"), Reply("done"))
+        self.assertEqual(self.requests[0]["tools"][0]["function"]["parameters"], spec.json_schema())
+        request = approve.await_args.args[0]
+        self.assertIsInstance(request, ToolApprovalRequested)
+        expected = {"names": ["甲", "乙"], "limit": 2}
+        self.assertEqual(request.call.arguments_dict(), expected)
+        self.execute.assert_awaited_once_with(request.call.arguments)
+        call = self.requests[1]["messages"][1]["tool_calls"][0]
+        self.assertEqual(json.loads(call["function"]["arguments"]), expected)
+
     async def test_broken_protocol_never_executes_tool_or_returns_a_draft(self):
         call = tool_delta('{"argument":"abc"}', name="length", id="id1")
         finish = choice({}, "tool_calls")
@@ -137,6 +169,7 @@ class OpenAIChatTests(IsolatedAsyncioTestCase):
             (call, finish, sse({"error": {"message": "failure"}}), DONE),
             (tool_delta('{"argument":', name="length", id="c"), finish, DONE),
             (tool_delta('{"argument":1}', name="length", id="c"), finish, DONE),
+            (tool_delta('{"argument":"a","argument":"b"}', name="length", id="c"), finish, DONE),
             (tool_delta('{"argument":"a","extra":1}', name="length", id="c"), finish, DONE),
             (choice({"content": "draft"}, "length"), DONE),
             (choice({"content": "draft"}, "stop"), choice({"content": "late"}), DONE),

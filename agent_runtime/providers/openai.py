@@ -1,4 +1,4 @@
-"""OpenAI-compatible Chat Completions adapter, with one string argument per tool."""
+"""OpenAI-compatible Chat Completions adapter, one function call per step."""
 from __future__ import annotations
 
 import json
@@ -37,7 +37,7 @@ def _message(message: Message) -> dict[str, Any]:
             "type": "function",
             "function": {
                 "name": message.name,
-                "arguments": json.dumps({"argument": message.argument}, ensure_ascii=False),
+                "arguments": json.dumps(message.arguments_dict(), ensure_ascii=False),
             },
         }],
     }
@@ -49,14 +49,18 @@ def _tool(spec: ToolSpec) -> dict[str, Any]:
         "function": {
             "name": spec.name,
             "description": spec.description,
-            "parameters": {
-                "type": "object",
-                "properties": {"argument": {"type": "string"}},
-                "required": ["argument"],
-                "additionalProperties": False,
-            },
+            "parameters": spec.json_schema(),
         },
     }
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ModelProtocolError("duplicate JSON field in tool arguments")
+        fields[key] = value
+    return fields
 
 
 def _object(value: object) -> dict[str, Any]:
@@ -123,12 +127,10 @@ class _Completion:
         if self.finish != "tool_calls" or not self.call_id or not self.name:
             raise ModelProtocolError("incomplete or unsupported completion")
         try:
-            args = _object(json.loads("".join(self.arguments)))
+            args = _object(json.loads("".join(self.arguments), object_pairs_hook=_unique_fields))
         except json.JSONDecodeError as exc:
             raise ModelProtocolError("invalid tool argument JSON") from exc
-        if set(args) != {"argument"} or not isinstance(args["argument"], str):
-            raise ModelProtocolError("tool requires exactly one string field: argument")
-        return ToolCall(self.call_id, self.name, args["argument"])
+        return ToolCall(self.call_id, self.name, arguments=args)
 
 
 @dataclass(frozen=True, slots=True)

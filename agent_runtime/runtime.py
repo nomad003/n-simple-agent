@@ -10,17 +10,31 @@ from .contracts import Model, Reply, StreamingModel
 from .events import Event, MessageAdded, RunEnded, RunStarted
 from .loop import run_loop
 from .plugins import Plugin, PluginSet
+from .tools import ToolApprover, ToolSpec
+from .tools.execution import ToolExecutor
 
 
 class AgentRuntime:
     def __init__(
-        self, model: Model | StreamingModel, *, plugins: Iterable[Plugin] = (), max_steps: int = 8
+        self,
+        model: Model | StreamingModel,
+        *,
+        plugins: Iterable[Plugin] = (),
+        max_steps: int = 8,
+        approve_tool: ToolApprover | None = None,
     ) -> None:
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("max_steps must be a positive integer")
+        if approve_tool is not None and not callable(approve_tool):
+            raise TypeError("approve_tool must be callable")
+        self._approve_tool = approve_tool
         self._model = model
         self._max_steps = max_steps
         self._plugins = PluginSet(plugins)
+
+    def tool_specs(self, *, plugins: Iterable[Plugin] = ()) -> tuple[ToolSpec, ...]:
+        """Preview the model-visible inventory, without executors or policy callbacks."""
+        return self._plugins.scoped(plugins).tools.specs
 
     async def run(self, prompt: str, *, plugins: Iterable[Plugin] = ()) -> Reply:
         """Drain the same stream as a UI, collecting only the committed reply."""
@@ -47,7 +61,7 @@ class AgentRuntime:
             prompt,
             run_id=run_id,
             model=self._model,
-            tools=scope.tools,
+            tools=ToolExecutor(scope.tools, scope.policies, self._approve_tool),
             max_steps=self._max_steps,
         )
         committed = False

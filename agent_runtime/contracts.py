@@ -1,9 +1,21 @@
 """Values shared with model adapters. No executable tool or live run is exposed."""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
+
+from .tools import Tool, ToolArguments, ToolSpec
+from .tools.schema import freeze_object, json_object
+
+__all__ = [
+    "Message", "Model", "ModelOutput", "ModelProtocolError", "Reply", "StreamingModel",
+    "TextChunk", "Tool", "ToolArguments", "ToolCall", "ToolResult", "ToolSpec", "UserMessage",
+]
+
+
+class ModelProtocolError(ValueError):
+    """The model did not provide one well-formed terminal action."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -11,11 +23,46 @@ class UserMessage:
     text: str
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class ToolCall:
+    """One immutable argument snapshot shared by history, approval and execution."""
+
     call_id: str
     name: str
-    argument: str
+    arguments: ToolArguments
+
+    def __init__(
+        self,
+        call_id: str,
+        name: str,
+        argument: str | ToolArguments | None = None,
+        *,
+        arguments: ToolArguments | None = None,
+    ) -> None:
+        if argument is not None:
+            if arguments is not None:
+                raise TypeError("pass either argument or arguments")
+            arguments = {"argument": argument} if isinstance(argument, str) else argument
+        if arguments is None:
+            raise ModelProtocolError("tool call requires arguments")
+        try:
+            snapshot = freeze_object(arguments)
+        except (ValueError, RecursionError) as exc:
+            raise ModelProtocolError("invalid JSON tool arguments") from exc
+        object.__setattr__(self, "call_id", call_id)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "arguments", snapshot)
+
+    @property
+    def argument(self) -> str:
+        """Original single-text-argument API."""
+        value = self.arguments.get("argument")
+        if len(self.arguments) != 1 or not isinstance(value, str):
+            raise ModelProtocolError("expected a single string argument")
+        return value
+
+    def arguments_dict(self) -> dict[str, object]:
+        return json_object(self.arguments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,18 +74,6 @@ class ToolResult:
 @dataclass(frozen=True, slots=True)
 class Reply:
     text: str
-
-
-@dataclass(frozen=True, slots=True)
-class ToolSpec:
-    name: str
-    description: str
-
-
-@dataclass(frozen=True, slots=True)
-class Tool:
-    spec: ToolSpec
-    execute: Callable[[str], Awaitable[str]]
 
 
 @dataclass(frozen=True, slots=True)
