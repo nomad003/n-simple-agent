@@ -4,9 +4,9 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
-from .contracts import Message, Model, Reply, StreamingModel, TextChunk, UserMessage
+from .contracts import Message, ModelContext, Reply, TextChunk, UserMessage
 from .events import MessageAdded, StepEvent, TextDelta
-from .model import stream_step
+from .model import ModelExecutor
 from .tools.execution import ToolExecutor
 
 
@@ -18,7 +18,7 @@ async def run_loop(
     prompt: str,
     *,
     run_id: str,
-    model: Model | StreamingModel,
+    model: ModelExecutor,
     tools: ToolExecutor,
     max_steps: int,
 ) -> AsyncGenerator[StepEvent, None]:
@@ -29,7 +29,8 @@ async def run_loop(
     for step in range(1, max_steps + 1):
         # Reserve the last model call for an answer, not another side effect.
         available = tools.specs if step < max_steps else ()
-        async with aclosing(stream_step(model, tuple(history), available)) as parts:
+        context = ModelContext(run_id, step, tuple(history), available)
+        async with aclosing(model.stream(context)) as parts:
             async for part in parts:
                 if isinstance(part, TextChunk):
                     yield TextDelta(run_id, step, part.text)

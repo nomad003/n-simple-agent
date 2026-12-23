@@ -1,21 +1,33 @@
 """Values shared with model adapters. No executable tool or live run is exposed."""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TypeAlias, runtime_checkable
 
 from .tools import Tool, ToolArguments, ToolSpec
 from .tools.schema import freeze_object, json_object
 
 __all__ = [
-    "Message", "Model", "ModelOutput", "ModelProtocolError", "Reply", "StreamingModel",
-    "TextChunk", "Tool", "ToolArguments", "ToolCall", "ToolResult", "ToolSpec", "UserMessage",
+    "BeforeModel", "Message", "Model", "ModelContext", "ModelOutput", "ModelProtocolError",
+    "Reply", "StreamingModel", "SystemMessage", "TextChunk", "Tool", "ToolArguments",
+    "ToolCall", "ToolResult", "ToolSpec", "UserMessage",
 ]
 
 
 class ModelProtocolError(ValueError):
     """The model did not provide one well-formed terminal action."""
+
+
+@dataclass(frozen=True, slots=True)
+class SystemMessage:
+    """Trusted instructions for one model request, not a conversation entry."""
+
+    text: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("system message must be non-empty text")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +95,23 @@ class TextChunk:
     text: str
 
 
-Message = UserMessage | ToolCall | ToolResult | Reply
+Message = SystemMessage | UserMessage | ToolCall | ToolResult | Reply
 ModelOutput = TextChunk | ToolCall | Reply
+
+
+@dataclass(frozen=True, slots=True)
+class ModelContext:
+    """Read-only step inputs, without executors, permissions or a mutable history."""
+
+    run_id: str
+    step: int
+    messages: tuple[Message, ...]
+    tools: tuple[ToolSpec, ...]
+
+
+BeforeModel: TypeAlias = Callable[
+    [ModelContext], SystemMessage | None | Awaitable[SystemMessage | None]
+]
 
 
 @runtime_checkable

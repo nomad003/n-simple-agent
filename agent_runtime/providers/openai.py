@@ -15,6 +15,7 @@ from agent_runtime import (
     ModelOutput,
     ModelProtocolError,
     Reply,
+    SystemMessage,
     TextChunk,
     ToolCall,
     ToolResult,
@@ -24,6 +25,8 @@ from agent_runtime import (
 
 
 def _message(message: Message) -> dict[str, Any]:
+    if isinstance(message, SystemMessage):
+        return {"role": "system", "content": message.text}
     if isinstance(message, UserMessage):
         return {"role": "user", "content": message.text}
     if isinstance(message, Reply):

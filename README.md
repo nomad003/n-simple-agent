@@ -1,6 +1,6 @@
 # ai-agent-runtime-next
 
-从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 03 步：工具注册、结构化参数、权限策略和进程内审批。内核、离线示例和基础测试只需标准库。
+从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 04 步：插件生命周期、类型化订阅和受控模型上下文。内核、离线示例和基础测试只需标准库。
 
 ## 运行
 
@@ -9,11 +9,13 @@
 ```sh
 python -m examples.demo
 python -m examples.approval
+python -m examples.plugins
 python -m unittest discover -s tests -v
 ```
 
 - `examples.demo`：离线模型先请求 `length`，工具返回 `6`，第二步模型分两段输出 `字符数：` 和 `6`。
 - `examples.approval`：确认是否添加一条内存笔记。输入 `y` 执行一次，其他输入或 EOF 拒绝。不会写入磁盘。
+- `examples.plugins`：连续执行三次，分别观察请求插件释放、临时插件卸载和运行时关闭。
 - 没有安装可选依赖时，只有 HTTP 适配器测试会跳过。
 
 ## 一个循环，两种消费方式
@@ -48,6 +50,46 @@ asyncio.run(main())
 - 兼容第 01 步仅提供 `Model.complete()` 的模型，不伪造增量；两种接口同时存在时优先使用流式接口。
 - `TextDelta(run_id, step, text)` 是第 `step` 步（从 1 开始）的临时预览，不进入消息历史。工具调用前也可能有预览。最终答案只认 `MessageAdded(Reply)`，不拼接所有步骤的增量。
 - 流按需拉取，不启动后台生产任务。插件与调用端依次看到相同的事件。失败时发送 `RunEnded(failed, error_type)`，继续迭代会抛出原异常。任务取消原样传播；提前退出请用 `aclosing`，已启动的流会关闭上游并通知插件，已交付最终回复则仍记为完成。关闭不能撤销已经执行的工具。
+
+## 插件：生命周期与行为边界
+
+插件声明保持不可变。`Plugin.setup(ctx)` 可以是同步或异步函数，只在激活时执行。资源获取成功后立即用 `ctx.on_close(...)` 登记同步或异步清理，`setup` 返回 `None`。工具与权限策略仍在 `Plugin` 构造时声明，因此 `tool_specs()` 不会打开资源。
+
+```python
+import asyncio
+from agent_runtime import AgentRuntime, Plugin, PluginContext, RunEnded, SystemMessage
+from examples.plugins import PreviewModel
+
+
+def audit(ctx: PluginContext) -> None:
+    ctx.on(RunEnded, lambda end: print(end.status))
+    ctx.on_close(lambda: print("审计已关闭"))
+
+
+async def main():
+    base = Plugin("audit", setup=audit)
+    style = Plugin("style", before_model=lambda _: SystemMessage("用中文。"))
+    brief = Plugin("brief", before_model=lambda _: SystemMessage("只给结论。"))
+    async with AgentRuntime(PreviewModel(), plugins=[base]) as runtime:
+        async with runtime.mount(style):
+            print((await runtime.run("A", plugins=[brief])).text)  # 中文 + 只给结论
+            print((await runtime.run("B")).text)                   # 仅中文
+        print((await runtime.run("C")).text)                       # 无附加上下文
+
+
+asyncio.run(main())
+```
+
+| 挂载方式 | 生效范围 | 释放时机 |
+| --- | --- | --- |
+| `AgentRuntime(..., plugins=[...])` | 当前实例；进入 `async with` 或首次执行、挂载时初始化一次 | `async with` 退出或 `await runtime.aclose()` |
+| `async with runtime.mount(plugin)` | 挂载成功后新启动的**所有**请求，含并发请求 | 退出即对新请求不可见，正在使用的运行结束后才释放资源 |
+| `run/stream(..., plugins=[...])` | 仅当次调用，`ctx.run_id` 为本次 ID；共享插件为 `None` | 流结束、失败、取消或显式 `aclose()` 时 |
+
+- **顺序与隔离**：在同一事件循环内，先构造器插件，再按挂载生效顺序，最后是请求插件。流在首次拉取时开始激活，已固定的工具、策略、订阅和钩子不随卸载改变。共享状态由插件自行保证并发安全；每次请求的独立状态可放在请求插件的 `setup` 闭包里。
+- **只读观察**：`ctx.on(RunEnded, handler)` 仅接收指定类型。原有 `Plugin.on_event` 仍接收全部事件。同步、按注册顺序执行，返回值无效，异常记录后继续；慢 I/O 应自行排队。监听、钩子和释放回调只能在 `setup` 期间注册，随作用域自动注销。
+- **模型前置钩子**：`Plugin.before_model` 或 `ctx.before_model(hook)` 可同步或异步。每次调用模型前，所有钩子依次收到同一份只读 `ModelContext(run_id, step, messages, tools)`，只允许返回 `SystemMessage` 或 `None`。返回的系统消息按顺序前置到本次模型输入，不进入 `MessageAdded`、不累加到下步历史。仅用于可信指令，不要把外部原文提升为系统消息。钩子异常或返回非法值会在调用模型前终止运行。工具权限和审批仍走独立管道。
+- **资源与失败**：初始化失败会逆序清理本次已登记的资源，不产生 `RunStarted`。不要在运行时插件初始化期间重入同一个 Runtime。运行结束时先通知监听者，再逆序释放请求资源，最后向消费端交付 `RunEnded`。普通清理异常记录后继续，不覆盖业务结果。关闭 Runtime 幂等，拒绝新请求，不强行取消已开始的流；宿主仍须消费完或关闭这些流。共享插件有资源时请使用 `async with` 或在 `finally` 中调用 `aclose()`。
 
 ## 工具接入
 
@@ -118,7 +160,7 @@ python -m examples.openai_chat "请简短介绍一下自己"
 ```text
 Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
                                   │
-             UserMessage → run_loop → stream_step → 模型适配器
+             UserMessage → run_loop → ModelExecutor → 模型适配器
                                ▲        │
                                │        ├── TextChunk → TextDelta（仅预览）
                                │        ├── Reply → 最终消息
@@ -131,7 +173,7 @@ Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
 | 文件 | 唯一职责 |
 | --- | --- |
 | `agent_runtime/contracts.py` | 模型接口、消息值、工具描述和执行函数的类型 |
-| `agent_runtime/model.py` | 归一化两种模型接口，校验单步流和最终动作 |
+| `agent_runtime/model.py` | 合并本轮附加上下文，归一化两种模型接口，校验单步流和最终动作 |
 | `agent_runtime/loop.py` | 维护单次历史和步数预算，协调模型与工具 |
 | `agent_runtime/tools/registry.py` | 每个插件作用域的工具绑定和可见定义 |
 | `agent_runtime/tools/schema.py` | 生成和校验参数契约，冻结 JSON 值 |
@@ -139,7 +181,8 @@ Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
 | `agent_runtime/tools/execution.py` | 每次运行独立的调用去重和执行管道 |
 | `agent_runtime/providers/openai.py` | 可选的 Chat Completions 请求映射和 SSE 解码 |
 | `agent_runtime/events.py` | 只读事件类型，不承载运行控制 |
-| `agent_runtime/plugins.py` | 合并插件、拒绝名称冲突、分发事件、隔离观察者异常 |
+| `agent_runtime/plugins/api.py` | 插件声明、类型化订阅、钩子和清理回调注册 |
+| `agent_runtime/plugins/host.py` | 初始化、作用域隔离、冲突检测、卸载与资源释放 |
 | `agent_runtime/runtime.py` | 对外入口、运行 ID、成功/失败/取消生命周期 |
 | `examples/demo.py` | 参考宿主；具体模型、工具、显示逻辑都在内核外 |
 
@@ -150,8 +193,8 @@ Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
 
 ## 后续顺序（尚未实现）
 
-1. 第 04 步：插件生命周期与受控行为扩展。观察者仍然只读。
-2. 会话、上下文与 Chat：从执行结果提交会话事实，覆盖中断与重放。Trace 和 UI 不作为业务数据源。
+1. 第 05 步：Session 会话、事件日志、恢复与重放。持久化以执行结果为准，不能依赖观察者成功。
+2. 上下文管理与 Chat 编排。Trace 和 UI 不作为业务数据源。
 3. 接入 CLI、HTTP/SSE，并用旧项目的行为用例做对照。每步先有独立验收，不预建空模块。
 
 设计参考：[Pi 的执行循环与扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md)、[DeepSeek Harness 的插件组合与作用域](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)。这里只采用单循环和显式组合，不复制完整框架。

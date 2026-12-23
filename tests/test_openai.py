@@ -18,6 +18,7 @@ from agent_runtime import (
     ModelProtocolError,
     Plugin,
     Reply,
+    SystemMessage,
     TextDelta,
     Tool,
     ToolApprovalRequested,
@@ -157,6 +158,24 @@ class OpenAIChatTests(IsolatedAsyncioTestCase):
         self.execute.assert_awaited_once_with(request.call.arguments)
         call = self.requests[1]["messages"][1]["tool_calls"][0]
         self.assertEqual(json.loads(call["function"]["arguments"]), expected)
+
+    async def test_before_model_system_messages_are_wire_only_and_step_local(self):
+        self.enqueue(
+            tool_delta('{"argument":"abc"}', name="length", id="id1"),
+            choice({}, "tool_calls"), DONE,
+        )
+        self.enqueue(choice({"content": "done"}, "stop"), DONE)
+        plugin = Plugin("context", before_model=lambda ctx: SystemMessage(f"step {ctx.step}"))
+        events = [e async for e in self.runtime.stream("q", plugins=[plugin])]
+        self.assertEqual(self.requests[0]["messages"], [
+            {"role": "system", "content": "step 1"}, {"role": "user", "content": "q"},
+        ])
+        messages = self.requests[1]["messages"]
+        self.assertEqual(messages[0], {"role": "system", "content": "step 2"})
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "tool"])
+        self.assertFalse(any(
+            isinstance(e, MessageAdded) and isinstance(e.message, SystemMessage) for e in events
+        ))
 
     async def test_broken_protocol_never_executes_tool_or_returns_a_draft(self):
         call = tool_delta('{"argument":"abc"}', name="length", id="id1")
