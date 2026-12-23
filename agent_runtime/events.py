@@ -1,0 +1,30 @@
+"""Read-only observations. Returning a value never changes a run."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+
+from .contracts import Message
+
+
+@dataclass(frozen=True, slots=True)
+class RunStarted:
+    run_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class MessageAdded:
+    run_id: str
+    message: Message
+
+
+@dataclass(frozen=True, slots=True)
+class RunEnded:
+    run_id: str
+    status: Literal["completed", "failed", "cancelled"]
+    error_type: str = ""
+
+
+Event = RunStarted | MessageAdded | RunEnded
+Observer = Callable[[Event], None]
