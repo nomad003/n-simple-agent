@@ -1,11 +1,14 @@
 """One conversation tree. Neither replay nor branch operations run application code."""
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 from uuid import uuid4
 
 from ..contracts import Message
@@ -28,31 +31,53 @@ class Session:
         self._broken = False
 
     @classmethod
-    @asynccontextmanager
-    async def open(
+    def open(
         cls, path: str | Path, *, context_turns: int | None = None
-    ) -> AsyncIterator[Session]:
-        """Own a single JSONL file until the scope exits. Never retry interrupted tools."""
-        session = cls(context_turns=context_turns)
-        async with JsonlLog.locked(Path(path)) as log:
-            await log.load(session._replay)
-            if not log.entries:
-                await log.append(session._log.entries[0])
-            session._log = log
-            active = session._state.active
-            if active is not None and active.pending is None:
-                await session._append("turn.aborted", run_id=active.run_id, status="interrupted")
-            try:
-                yield session
-            finally:
-                session._closed = True
+    ) -> AbstractAsyncContextManager[Session]:
+        """Open or initialize a host-selected JSONL file."""
+        return cls(context_turns=context_turns)._file(Path(path), mode="a+b")
 
-    def _replay(self, entry: SessionEntry) -> None:
+    @classmethod
+    def open_named(
+        cls, directory: str | Path, session_id: str | None = None, *,
+        context_turns: int | None = None,
+    ) -> AbstractAsyncContextManager[Session]:
+        """Create with a generated ID, or strictly reopen an existing ID in this directory."""
+        session = cls(context_turns=context_turns)
+        if session_id is None:
+            return session._file(Path(directory) / f"{session.session_id}.jsonl", mode="x+b")
+        if not re.fullmatch(r"[0-9a-f]{32}", session_id):
+            raise FileNotFoundError("unknown session")
+        return session._file(
+            Path(directory) / f"{session_id}.jsonl", mode="r+b", expected_id=session_id,
+        )
+
+    @asynccontextmanager
+    async def _file(
+        self, path: Path, *, mode: Literal["a+b", "x+b", "r+b"], expected_id: str | None = None,
+    ) -> AsyncIterator[Session]:
+        async with JsonlLog.locked(path, mode=mode) as log:
+            await log.load(partial(self._replay, expected_id=expected_id))
+            if not log.entries:
+                if expected_id is not None:
+                    raise SessionCorrupt("missing session header")
+                await log.append(self._log.entries[0])
+            self._log = log
+            active = self._state.active
+            if active is not None and active.pending is None:
+                await self._append("turn.aborted", run_id=active.run_id, status="interrupted")
+            try:
+                yield self
+            finally:
+                self._closed = True
+
+    def _replay(self, entry: SessionEntry, *, expected_id: str | None) -> None:
         if entry.sequence == 1:
             session_id = entry.data.get("session_id")
             if (
                 entry.kind != "session.created" or len(entry.data) != 1
                 or not isinstance(session_id, str) or not session_id.strip()
+                or (expected_id is not None and session_id != expected_id)
             ):
                 raise SessionCorrupt("invalid session header")
             return

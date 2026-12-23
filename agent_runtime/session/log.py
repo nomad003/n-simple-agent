@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from ..values import freeze_object, json_object
 
@@ -76,9 +76,12 @@ class JsonlLog(MemoryLog):
 
     @classmethod
     @asynccontextmanager
-    async def locked(cls, path: Path) -> AsyncIterator[JsonlLog]:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a+b") as file:
+    async def locked(
+        cls, path: Path, *, mode: Literal["a+b", "x+b", "r+b"] = "a+b",
+    ) -> AsyncIterator[JsonlLog]:
+        if mode != "r+b":
+            path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open(mode) as file:
             file.seek(0)
             try:
                 if sys.platform == "win32":
@@ -142,6 +145,7 @@ class JsonlLog(MemoryLog):
         line = entry.encode()
 
         def write() -> None:
+            self._file.seek(0, os.SEEK_END)
             if self._file.write(line) != len(line):
                 raise OSError("short session log write")
             self._file.flush()

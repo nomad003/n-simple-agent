@@ -1,6 +1,6 @@
 # ai-agent-runtime-next
 
-从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 06 步：按模型调用组装上下文、分配输入预算、裁剪历史和生成可选摘要。内核、离线示例和基础测试只需标准库。
+从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 07 步：轻量 Chat 编排、按用户选择会话、请求级插件和审批续接。内核、离线示例和基础测试只需标准库。
 
 ## 运行
 
@@ -12,6 +12,7 @@ python -m examples.approval
 python -m examples.plugins
 python -m examples.session
 python -m examples.context
+python -m examples.chat
 python -m unittest discover -s tests -v
 ```
 
@@ -20,7 +21,61 @@ python -m unittest discover -s tests -v
 - `examples.plugins`：连续执行三次，分别观察请求插件释放、临时插件卸载和运行时关闭。
 - `examples.session`：在临时文件中创建分支、暂停并关闭会话，重新打开后输入 `y` 批准，或输入 `n` 拒绝。示例退出后删除临时目录。
 - `examples.context`：比较第 5 次请求的实际模型输入和会话记录，查看历史裁剪、摘要与插件资料占用的预算。
+- `examples.chat`：用 Alice 的身份发起流式对话，重新打开文件会话继续提问，再验证 Bob 的上下文和历史独立。
 - 没有安装可选依赖时，只有 HTTP 适配器测试会跳过。
+
+## Chat：在 Agent 上组织多轮请求
+
+`ChatRuntime` 只负责选择用户的会话、组装请求插件和投影输出。它借用宿主创建的 `AgentRuntime`，不会关闭它，不需要 HTTP 服务，也没有另一套状态机。单次执行或直接操作 `Session` 仍可只用 Agent。
+
+```python
+import asyncio
+from contextlib import aclosing
+from agent_runtime import AgentRuntime, ChatRequest, ChatResponse, ChatRuntime, TextDelta
+from examples.chat import DemoModel, plugins_for
+
+
+async def main():
+    async with AgentRuntime(DemoModel()) as agent:
+        chat = ChatRuntime(agent, request_plugins=plugins_for)
+        first = await chat.run(ChatRequest("今天评审设计。"), user_id="alice")
+        print(first.reply)
+
+        follow = ChatRequest("还记得第一条消息吗？", session_id=first.session_id)
+        async with aclosing(chat.stream(follow, user_id="alice")) as events:
+            async for event in events:
+                if isinstance(event, TextDelta):
+                    print(event.text, end="", flush=True)
+                elif isinstance(event, ChatResponse):
+                    print()
+                    print("状态：", event.status)
+
+
+asyncio.run(main())
+```
+
+- **身份与历史**：`user_id=` 必须来自宿主已认证的身份，不应从客户端请求体转发。多租户宿主应传入包含租户范围的唯一主体 ID。`ChatRequest(prompt, session_id=None, metadata=...)` 只接受当前输入，不接受用户身份、历史消息、工具、权限或系统提示。`metadata` 是不可信的只读 JSON 快照，默认不传给模型，不写入日志。
+- **会话选择**：省略 `session_id` 会创建新会话，后续传入返回的 ID 才续聊。未知 ID 和其他用户的 ID 都抛 `ChatSessionNotFound`，不会按客户端 ID 新建。并发占用同一会话抛 `SessionConflict`，不同会话可同时运行。
+- **存储**：默认 `ChatSessions()` 在当前实例内保存会话，不自动淘汰。需要跨重启时传 `ChatRuntime(agent, sessions=ChatSessions(directory, context_turns=10))`。宿主提供可信的私有根目录；每个用户使用独立子目录，每次请求独占打开对应 JSONL 并校验文件头。目录分隔并不代替身份验证或文件系统权限。管理分支或读取历史时，使用 `async with chat.sessions.open(user_id, session_id) as session:`，不要持有同一个会话再发起对话。
+- **插件**：`request_plugins(ctx: ChatContext)` 可同步或异步，接收 `request_id`、`user_id`、已解析的 `session_id`、`branch` 和原始 `request`。执行顺序是 Agent 已有插件 → 工厂返回的插件 → `chat.run/stream(..., plugins=...)` 的本次插件。权限策略仍由 Agent 执行。不要根据不可信 `metadata` 授予权限或提升为系统指令。
+- **结果**：`chat.run()` 直接收集 `chat.stream()` 最后一项。流以 `ChatStarted` 开始，按需转发 `TextDelta`、`ContextPrepared` 和 `ToolApprovalRequested`，最后在释放请求插件及会话锁后返回一个 `ChatResponse`。`reply` 只取已提交的 `Reply`，不要将其再次拼接到预览上。原始工具结果和历史不会作为 Chat 事件转发；审批通知仍含待确认参数，宿主对外展示前要做访问控制和脱敏。执行失败原样抛出异常，不伪造成功响应；提前退出请用 `aclosing`。
+
+### Chat 审批续接
+
+没有配置 Agent 审批器且调用需要确认时，`response.status == "waiting_approval"`，`response.reply` 为空，`response.pending` 保存待确认的只读快照。`response.resume_request()` 生成只含 `session_id`、`run_id`、`call_id` 的 `ChatResume`，不会直接授权。
+
+```python
+selector = response.resume_request()
+# agent_plugins 应包含原工具及策略插件。confirm 是宿主提供的真实审批函数。
+async with AgentRuntime(model, plugins=agent_plugins, approve_tool=confirm) as agent:
+    reviewer = ChatRuntime(agent, sessions=chat.sessions, request_plugins=plugins_for)
+    result = await reviewer.run(selector, user_id=authenticated_user_id)
+
+# 如果决定放弃，则用以下操作代替上面的续接，不调用模型、插件或工具：
+# await chat.reject(selector, user_id=authenticated_user_id)
+```
+
+每次请求有新的 `request_id`，审批续接仍使用原 `run_id`。Chat 只从当前用户会话读取原提案，过期或不匹配的 ID 在调用插件工厂前就会被拒绝。实际权限校验和宿主确认复用 Agent；没有审批器时续接仍是等待状态。请求级插件必须在续接时重新提供。
 
 ## 一个循环，两种消费方式
 
@@ -272,8 +327,10 @@ python -m examples.openai_chat "请简短介绍一下自己"
 ## 边界
 
 ```text
-Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
-                                  │
+ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ──┐
+                                                              ▼
+直接嵌入 → AgentRuntime.run() ────────────────────→ AgentRuntime.stream()
+                                                        │
              UserMessage → run_loop → ModelExecutor → ContextBuilder → 模型适配器
                                ▲        │
                                │        ├── TextChunk → TextDelta（仅预览）
@@ -286,6 +343,9 @@ Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
 
 | 文件 | 唯一职责 |
 | --- | --- |
+| `agent_runtime/chat/contracts.py` | Chat 请求、续接标识、宿主上下文和响应 |
+| `agent_runtime/chat/sessions.py` | 按用户隔离内存或文件会话，管理请求期间的独占访问 |
+| `agent_runtime/chat/runtime.py` | 组合请求级插件，调用 Agent 流并投影 Chat 输出 |
 | `agent_runtime/contracts.py` | 模型接口、消息值、工具描述和执行函数的类型 |
 | `agent_runtime/model.py` | 使用本步上下文计划调用模型，归一化增量并校验最终动作 |
 | `agent_runtime/context/builder.py` | 合并系统指令与可选资料，按完整轮次选择历史，生成只读计划和统计 |
@@ -314,8 +374,8 @@ Host → AgentRuntime.run() → AgentRuntime.stream() ← 流式调用方
 
 ## 后续顺序（尚未实现）
 
-1. 第 07 步：Chat 请求编排。复用 Session、Context 和 Agent，不另起执行循环。
-2. Skills、Memory 等能力插件。Trace 和 UI 不作为业务数据源。
-3. 接入 CLI、HTTP/SSE，并用旧项目的行为用例做对照。每步先有独立验收，不预建空模块。
+1. 第 08 步：Skills、Memory 等能力插件。复用请求插件工厂和上下文扩展点。
+2. 接入 CLI、HTTP/SSE、Telemetry。Trace 和 UI 不作为业务数据源。
+3. Benchmark 与旧项目行为对照。每步先有独立验收，不预建空模块。
 
 设计参考：[Pi 的执行循环与扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md)、[DeepSeek Harness 的插件组合与作用域](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)。这里只采用单循环和显式组合，不复制完整框架。

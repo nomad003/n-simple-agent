@@ -1,4 +1,16 @@
 """Public contracts for hosts, model adapters and plugins."""
+from .chat import (
+    ChatContext,
+    ChatEvent,
+    ChatPluginFactory,
+    ChatRequest,
+    ChatResponse,
+    ChatResume,
+    ChatRuntime,
+    ChatSessionNotFound,
+    ChatSessions,
+    ChatStarted,
+)
 from .context import (
     ContextBudget,
     ContextBuilder,
@@ -58,7 +70,9 @@ from .tools import (
 )
 
 __all__ = [
-    "AgentRuntime", "BeforeModel", "ContextBudget", "ContextBuilder", "ContextNote",
+    "AgentRuntime", "BeforeModel", "ChatContext", "ChatEvent", "ChatPluginFactory", "ChatRequest",
+    "ChatResponse", "ChatResume", "ChatRuntime", "ChatSessionNotFound", "ChatSessions",
+    "ChatStarted", "ContextBudget", "ContextBuilder", "ContextNote",
     "ContextOverflow", "ContextPlan", "ContextPrepared", "Event", "Message", "MessageAdded",
     "Model", "ModelContext", "ModelOutput", "ModelProtocolError", "Observer", "PendingApproval",
     "Plugin", "PluginContext", "Reply", "RunEnded", "RunStarted", "Session", "SessionConflict",
