@@ -1,6 +1,8 @@
 """Offline integration tests for the optional Chat Completions adapter."""
 import json
 from contextlib import aclosing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import AsyncMock
 
@@ -32,6 +34,8 @@ from agent_runtime import (
     ToolSpec,
 )
 from agent_runtime.providers.openai import OpenAIChatModel
+from plugins.memory import MemoryStore, memory_plugin
+from plugins.skills import SkillCatalog, skills_plugin
 
 
 def sse(payload):
@@ -235,6 +239,37 @@ class OpenAIChatTests(IsolatedAsyncioTestCase):
         self.assertEqual(note, {"role": "user", "content": reference.render()})
         self.assertEqual(user, {"role": "user", "content": "question"})
         self.assertEqual(session.history[1].text, "x" * 2000)
+
+    async def test_skill_and_memory_use_the_existing_wire_roles_without_granting_tools(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / "SKILL.md"
+            skill.write_text(
+                "---\nname: report\ndescription: Create status reports\n"
+                "allowed-tools: privileged\n---\n# Selected instructions",
+                encoding="utf-8",
+            )
+            store = MemoryStore(root / "memory.sqlite3")
+            await store.remember("user", "project", "Oriole")
+            plugins = [skills_plugin(SkillCatalog(root)), memory_plugin(store, user_id="user")]
+            model = OpenAIChatModel(self.client, "demo")
+            self.enqueue(
+                tool_delta('{"name":"report"}', id="load-1", name="load_skill"),
+                choice({}, "tool_calls"), DONE,
+            )
+            self.enqueue(choice({"content": "done"}, "stop"), DONE)
+            agent = AgentRuntime(model, plugins=plugins, max_steps=2)
+            self.assertEqual(await agent.run("project report"), Reply("done"))
+            first, second = self.requests
+            self.assertEqual([t["function"]["name"] for t in first["tools"]], ["load_skill"])
+            self.assertNotIn("Selected instructions", repr(first))
+            self.assertNotIn("privileged", repr(first))
+            self.assertIn("Create status reports", repr(first))
+            self.assertIn("Oriole", repr(first))
+            self.assertNotIn("tools", second)
+            self.assertNotIn("system", [m["role"] for m in first["messages"] + second["messages"]])
+            self.assertEqual(second["messages"][-1]["role"], "tool")
+            self.assertIn("Selected instructions", second["messages"][-1]["content"])
 
     async def test_broken_protocol_never_executes_tool_or_returns_a_draft(self):
         call = tool_delta('{"argument":"abc"}', name="length", id="id1")

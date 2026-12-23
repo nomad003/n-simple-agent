@@ -1,6 +1,6 @@
 # ai-agent-runtime-next
 
-从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 07 步：轻量 Chat 编排、按用户选择会话、请求级插件和审批续接。内核、离线示例和基础测试只需标准库。
+从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 08 步：按需加载 Skills、按用户检索长期记忆。内核、离线示例和基础测试只需标准库。
 
 ## 运行
 
@@ -13,6 +13,7 @@ python -m examples.plugins
 python -m examples.session
 python -m examples.context
 python -m examples.chat
+python -m examples.skills_memory
 python -m unittest discover -s tests -v
 ```
 
@@ -22,7 +23,58 @@ python -m unittest discover -s tests -v
 - `examples.session`：在临时文件中创建分支、暂停并关闭会话，重新打开后输入 `y` 批准，或输入 `n` 拒绝。示例退出后删除临时目录。
 - `examples.context`：比较第 5 次请求的实际模型输入和会话记录，查看历史裁剪、摘要与插件资料占用的预算。
 - `examples.chat`：用 Alice 的身份发起流式对话，重新打开文件会话继续提问，再验证 Bob 的上下文和历史独立。
+- `examples.skills_memory`：离线模型先看技能目录，写周报时才请求正文。Alice 的新会话能召回项目名，Bob 看不到它。示例在临时目录创建 SQLite 数据库，退出后删除。
 - 没有安装可选依赖时，只有 HTTP 适配器测试会跳过。
+
+## Skills 和 Memory：可选的外部插件
+
+`agent_runtime/plugins/` 只提供插件机制；仓库顶层 `plugins/` 实现具体能力。它们随 wheel 发布，但不会自动导入、扫描目录、读取用户资料或创建数据库。以下是从源码目录运行的组合示例，安装后请把技能目录换成宿主自己的路径。
+
+```python
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from agent_runtime import AgentRuntime, ChatRequest, ChatRuntime
+from examples.skills_memory import DemoModel
+from plugins.memory import MemoryStore, memory_plugin
+from plugins.skills import SkillCatalog, skills_plugin
+
+
+async def main(path):
+    # 宿主启动时准备可信目录和私有存储。真实项目可使用持久路径。
+    skills = skills_plugin(SkillCatalog("examples/skills"))
+    store = MemoryStore(path)
+    await store.remember("alice", "周报项目", "云雀")
+
+    def plugins_for(ctx):
+        # 身份来自宿主。不要用请求的 metadata，也不要把 Alice 的插件挂到共享 Agent 上。
+        return (memory_plugin(store, user_id=ctx.user_id),)
+
+    async with AgentRuntime(DemoModel(), plugins=[skills]) as agent:
+        chat = ChatRuntime(agent, request_plugins=plugins_for)
+        for user in ("alice", "bob"):
+            result = await chat.run(ChatRequest("写周报：接口联调已完成"), user_id=user)
+            print(user, result.reply)
+
+
+with TemporaryDirectory() as directory:
+    asyncio.run(main(Path(directory) / "memory.sqlite3"))
+```
+
+### Skills：目录与正文分开
+
+- `SkillCatalog(root, *more_roots)` 只递归扫描显式指定的可信目录中的 `SKILL.md`，忽略隐藏子目录、链接和 `disable-model-invocation: true` 的技能。目录按名称排序；重复名称或无效的必填字段抛 `SkillError`。修改元数据后重建目录并重新挂载插件。
+- 文件必须是 UTF-8，开头用 `---` 包围 `name` 和 `description`。名称为小写字母、数字及分隔用的单连字符，最长 64 个字符；描述最长 1024 个字符。支持普通文本、单/双引号和 `>`、`|` 等简单多行描述，不是完整 YAML 解析器。头部上限 8 KiB，整份文档上限 128 KiB。示例：[status-report/SKILL.md](examples/skills/status-report/SKILL.md)。
+- `skills_plugin(catalog)` 只把名称、描述作为 `ContextNote` 提供；`load_skill` 的参数 schema 只接受已登记名称，例如 `{"name":"status-report"}`，不接受路径。只有模型选择该工具且通过现有权限管道，才读取完整 Markdown。它作为普通 `ToolResult` 返回，受上下文预算约束，启用 Session 时会进入工具历史。不会执行脚本，`allowed-tools` 等字段不能增加权限。
+
+### Memory：跨会话、按用户隔离
+
+- `MemoryStore(path)` 使用标准库 SQLite，`await store.remember(user_id, key, value)` 按用户和键新增或替换一条事实，`await store.forget(user_id, key)` 删除该条记录，`await store.search(user_id, query, limit=3)` 返回匹配结果。键和值分别最多 128 和 1024 个字符。普通聊天不会被自动写成长期记忆。
+- `memory_plugin(store, user_id=ctx.user_id)` 默认只读。每次模型调用根据**当前用户问题**检索该用户的记录，中文按相邻双字、英文按归一化单词匹配，优先匹配键，再匹配值。默认最多 3 条，可设置 `limit=1..20`。无命中不注入；SQLite 读取失败仅记录错误类型。适合小型本地记忆库，不是向量检索。
+- 召回结果和技能目录都是可裁剪的参考资料，不是 `SystemMessage`，默认优先级分别为 5 和 10。记忆条目不会直接写入会话；模型回复或工具调用中仍可能出现相关内容。
+- 需要让模型提议修改时，宿主显式设置 `allow_writes=True`，才会注册 `memory_save(key, value)` 和 `memory_forget(key)`。两者都要求批准，未提供审批器时复用下文的 Chat 暂停与续接机制。续接时需重新提供相同用户、数据库路径和写入工具。工具参数不能指定用户、路径或审批决定。写入错误会向调用方抛出；取消不能撤销已提交的写入。
+- 数据库和 Session 日志均为明文，宿主应使用私有目录并隔离租户。删除记忆只影响后续召回，不会清除旧会话、审批记录或外部备份。
 
 ## Chat：在 Agent 上组织多轮请求
 
@@ -365,6 +417,8 @@ ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ─�
 | `agent_runtime/plugins/api.py` | 插件声明、类型化订阅、钩子和清理回调注册 |
 | `agent_runtime/plugins/host.py` | 初始化、作用域隔离、冲突检测、卸载与资源释放 |
 | `agent_runtime/runtime.py` | 对外入口、运行 ID、成功/失败/取消生命周期 |
+| `plugins/skills/` | 仅通过公共插件 API 提供技能发现、目录和受控加载工具 |
+| `plugins/memory/` | 用户隔离的 SQLite 记忆库、检索与审批写入工具 |
 | `examples/demo.py` | 参考宿主；具体模型、工具、显示逻辑都在内核外 |
 
 - **工具和观察者分开。** 模型只收到消息和 `ToolSpec`，看不到执行函数。工具结果回到模型；观察者返回值不参与决策。观察者同步、按注册顺序调用，慢 I/O 请自行排队。
@@ -374,8 +428,7 @@ ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ─�
 
 ## 后续顺序（尚未实现）
 
-1. 第 08 步：Skills、Memory 等能力插件。复用请求插件工厂和上下文扩展点。
-2. 接入 CLI、HTTP/SSE、Telemetry。Trace 和 UI 不作为业务数据源。
-3. Benchmark 与旧项目行为对照。每步先有独立验收，不预建空模块。
+1. 第 09 步：接入 CLI、HTTP/SSE、Telemetry。Trace 和 UI 不作为业务数据源。
+2. 第 10 步：Benchmark 与旧项目行为对照。每步先有独立验收，不预建空模块。
 
 设计参考：[Pi 的执行循环与扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md)、[DeepSeek Harness 的插件组合与作用域](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)。这里只采用单循环和显式组合，不复制完整框架。
