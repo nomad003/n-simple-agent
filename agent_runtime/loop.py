@@ -1,9 +1,22 @@
-"""One model/tool loop. No plugin discovery, session, transport or trace code."""
+"""One pull-driven model/tool loop. No plugin discovery, session or transport."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import aclosing
 
-from .contracts import Message, Model, Reply, Tool, ToolCall, ToolResult, UserMessage
+from .contracts import (
+    Message,
+    Model,
+    Reply,
+    StreamingModel,
+    TextChunk,
+    Tool,
+    ToolCall,
+    ToolResult,
+    UserMessage,
+)
+from .events import MessageAdded, TextDelta
+from .model import stream_step
 
 
 class StepLimitExceeded(RuntimeError):
@@ -13,48 +26,47 @@ class StepLimitExceeded(RuntimeError):
 async def run_loop(
     prompt: str,
     *,
-    model: Model,
+    run_id: str,
+    model: Model | StreamingModel,
     tools: Mapping[str, Tool],
     max_steps: int,
-    on_message: Callable[[Message], None],
-) -> Reply:
+) -> AsyncGenerator[MessageAdded | TextDelta, None]:
     history: list[Message] = []
     seen_calls: set[str] = set()
     specs = tuple(tool.spec for tool in tools.values())
 
-    def append(message: Message) -> None:
+    def append(message: Message) -> MessageAdded:
         history.append(message)
-        on_message(message)
+        return MessageAdded(run_id, message)
+
+    def resolve(call: ToolCall, step: int) -> Tool:
+        if call.call_id in seen_calls:
+            raise ValueError(f"duplicate tool call id: {call.call_id}")
+        if step == max_steps:
+            raise StepLimitExceeded(f"model step limit reached: {max_steps}")
+        if call.name not in tools:
+            raise ValueError(f"unknown tool: {call.name}")
+        seen_calls.add(call.call_id)
+        return tools[call.name]
 
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be non-empty text")
-    append(UserMessage(prompt))
+    yield append(UserMessage(prompt))
     for step in range(1, max_steps + 1):
         # Reserve the last model call for an answer, not another side effect.
-        action = await model.complete(tuple(history), specs if step < max_steps else ())
-        if isinstance(action, Reply):
-            if not isinstance(action.text, str) or not action.text.strip():
-                raise ValueError("model returned an empty reply")
-            append(action)
-            return action
-        if not isinstance(action, ToolCall):
-            raise TypeError("model must return Reply or ToolCall")
-        if not isinstance(action.call_id, str) or not action.call_id.strip():
-            raise ValueError("tool call requires an id")
-        if action.call_id in seen_calls:
-            raise ValueError(f"duplicate tool call id: {action.call_id}")
-        if not isinstance(action.argument, str):
-            raise TypeError("tool argument must be text")
-        if step == max_steps:
-            break
-        if not isinstance(action.name, str) or action.name not in tools:
-            raise ValueError(f"unknown tool: {action.name}")
+        parts = stream_step(model, tuple(history), specs if step < max_steps else ())
+        async with aclosing(parts):
+            async for part in parts:
+                if isinstance(part, TextChunk):
+                    yield TextDelta(run_id, step, part.text)
+                    continue
+                if isinstance(part, Reply):
+                    yield append(part)
+                    return
 
-        seen_calls.add(action.call_id)
-        append(action)
-        output = await tools[action.name].execute(action.argument)
-        if not isinstance(output, str):
-            raise TypeError("tool result must be text")
-        append(ToolResult(action.call_id, output))
-
-    raise StepLimitExceeded(f"model step limit reached: {max_steps}")
+                tool = resolve(part, step)
+                yield append(part)
+                output = await tool.execute(part.argument)
+                if not isinstance(output, str):
+                    raise TypeError("tool result must be text")
+                yield append(ToolResult(part.call_id, output))

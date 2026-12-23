@@ -30,7 +30,7 @@ class Plugin:
         if handler is not None and (
             not callable(handler)
             or inspect.iscoroutinefunction(handler)
-            or inspect.iscoroutinefunction(handler.__call__)
+            or inspect.iscoroutinefunction(type(handler).__call__)
         ):
             raise TypeError("on_event must be a synchronous callback")
 

@@ -4,8 +4,18 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
 from agent_runtime import (
-    AgentRuntime, MessageAdded, Plugin, Reply, RunEnded, RunStarted, StepLimitExceeded,
-    Tool, ToolCall, ToolResult, ToolSpec, UserMessage,
+    AgentRuntime,
+    MessageAdded,
+    Plugin,
+    Reply,
+    RunEnded,
+    RunStarted,
+    StepLimitExceeded,
+    Tool,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+    UserMessage,
 )
 
 
@@ -85,12 +95,13 @@ class RuntimeTests(IsolatedAsyncioTestCase):
 
     async def test_faulty_observer_does_not_override_success_or_skip_other_listeners(self):
         def broken(event):
-            if isinstance(event, RunEnded):
-                raise RuntimeError("trace unavailable")
+            raise RuntimeError("trace unavailable")
 
         runtime = AgentRuntime(ScriptedModel(Reply("ok")), plugins=[Plugin("bad", on_event=broken)])
-        with self.assertLogs(level="ERROR"):
+        with self.assertLogs(level="ERROR") as logs:
             self.assertEqual(await runtime.run("hello", plugins=[self.recorder]), Reply("ok"))
+        self.assertEqual(len(logs.records), 4)
+        self.assertEqual(len(self.events), 4)
         self.assertEqual(self.events[-1].status, "completed")
 
     async def test_unknown_or_duplicate_call_never_executes(self):

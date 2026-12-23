@@ -1,19 +1,20 @@
-"""Host API: bind a run, report its lifecycle and propagate the original outcome."""
+"""Host entry points. Streaming is the sole execution path."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import AsyncGenerator, Iterable
+from contextlib import aclosing
 from uuid import uuid4
 
-from .contracts import Model, Reply
-from .events import MessageAdded, RunEnded, RunStarted
+from .contracts import Model, Reply, StreamingModel
+from .events import Event, MessageAdded, RunEnded, RunStarted
 from .loop import run_loop
 from .plugins import Plugin, PluginSet
 
 
 class AgentRuntime:
     def __init__(
-        self, model: Model, *, plugins: Iterable[Plugin] = (), max_steps: int = 8
+        self, model: Model | StreamingModel, *, plugins: Iterable[Plugin] = (), max_steps: int = 8
     ) -> None:
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("max_steps must be a positive integer")
@@ -22,23 +23,48 @@ class AgentRuntime:
         self._plugins = PluginSet(plugins)
 
     async def run(self, prompt: str, *, plugins: Iterable[Plugin] = ()) -> Reply:
-        """Run with a fresh history. Additional plugins exist only for this invocation."""
+        """Drain the same stream as a UI, collecting only the committed reply."""
+        reply = None
+        async for event in self.stream(prompt, plugins=plugins):
+            if isinstance(event, MessageAdded) and isinstance(event.message, Reply):
+                reply = event.message
+        if reply is None:
+            raise RuntimeError("run ended without a reply")
+        return reply
+
+    async def stream(
+        self, prompt: str, *, plugins: Iterable[Plugin] = ()
+    ) -> AsyncGenerator[Event, None]:
+        """Pull events in order. When stopping early, explicitly close the iterator."""
         scope = self._plugins.scoped(plugins)
         run_id = uuid4().hex
-        scope.emit(RunStarted(run_id))
-        try:
-            reply = await run_loop(
-                prompt,
-                model=self._model,
-                tools=scope.tools,
-                max_steps=self._max_steps,
-                on_message=lambda message: scope.emit(MessageAdded(run_id, message)),
-            )
-        except asyncio.CancelledError:
-            scope.emit(RunEnded(run_id, "cancelled"))
-            raise
-        except Exception as exc:
-            scope.emit(RunEnded(run_id, "failed", type(exc).__name__))
-            raise
-        scope.emit(RunEnded(run_id, "completed"))
-        return reply
+
+        def publish(event: Event) -> Event:
+            scope.emit(event)
+            return event
+
+        steps = run_loop(
+            prompt,
+            run_id=run_id,
+            model=self._model,
+            tools=scope.tools,
+            max_steps=self._max_steps,
+        )
+        committed = False
+        # Keep aclose outside the error-to-event conversion: an upstream cleanup
+        # error must never make this generator yield while the caller is closing it.
+        async with aclosing(steps):
+            try:
+                yield publish(RunStarted(run_id))
+                async for event in steps:
+                    if isinstance(event, MessageAdded) and isinstance(event.message, Reply):
+                        committed = True
+                    yield publish(event)
+            except (asyncio.CancelledError, GeneratorExit):
+                # There is no consumer left. A delivered reply is already final.
+                publish(RunEnded(run_id, "completed" if committed else "cancelled"))
+                raise
+            except Exception as exc:
+                yield publish(RunEnded(run_id, "failed", type(exc).__name__))
+                raise
+        yield publish(RunEnded(run_id, "completed"))

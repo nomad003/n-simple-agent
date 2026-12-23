@@ -20,11 +20,20 @@ class MessageAdded:
 
 
 @dataclass(frozen=True, slots=True)
+class TextDelta:
+    """Live text for one model step, not part of committed history."""
+
+    run_id: str
+    step: int
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
 class RunEnded:
     run_id: str
     status: Literal["completed", "failed", "cancelled"]
     error_type: str = ""
 
 
-Event = RunStarted | MessageAdded | RunEnded
+Event = RunStarted | MessageAdded | TextDelta | RunEnded
 Observer = Callable[[Event], None]
