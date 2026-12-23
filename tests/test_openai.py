@@ -4,7 +4,7 @@ from contextlib import aclosing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, SkipTest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 try:
     import httpx
@@ -16,6 +16,7 @@ except ModuleNotFoundError as exc:
 
 from agent_runtime import (
     AgentRuntime,
+    ChatRequest,
     ContextBudget,
     ContextBuilder,
     ContextNote,
@@ -34,6 +35,8 @@ from agent_runtime import (
     ToolSpec,
 )
 from agent_runtime.providers.openai import OpenAIChatModel
+from apps.shared import Settings, open_host
+from apps.shared.wire import error_code
 from plugins.memory import MemoryStore, memory_plugin
 from plugins.skills import SkillCatalog, skills_plugin
 
@@ -101,6 +104,41 @@ class OpenAIChatTests(IsolatedAsyncioTestCase):
             200, headers={"Content-Type": "text/event-stream; charset=utf-8"}, stream=wire,
         ))
         return wire
+
+    async def test_host_configures_reuses_and_closes_the_client_even_on_provider_failure(self):
+        settings = Settings(
+            model="test-model", api_key="example-key", api_base="https://example.invalid/v1",
+            timeout=9,
+        )
+        self.enqueue(choice({"content": "reply"}, "stop"), DONE)
+        self.responses.append(httpx.Response(200, headers={"Content-Type": "text/plain"}))
+        clients = []
+        client_type = httpx.AsyncClient
+
+        def handle(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer example-key")
+            self.assertEqual(request.extensions["timeout"]["read"], 9)
+            return self.handle(request)
+
+        def create_client(**kwargs):
+            client = client_type(transport=httpx.MockTransport(handle), **kwargs)
+            clients.append(client)
+            return client
+
+        with (
+            patch.object(httpx, "AsyncClient", side_effect=create_client),
+            self.assertRaises(httpx.HTTPError) as failed,
+        ):
+            async with open_host(settings) as host:
+                first = await host.chat.run(ChatRequest("question"), user_id="owner")
+                self.assertEqual(first.reply, "reply")
+                self.assertFalse(clients[0].is_closed)
+                await host.chat.run(ChatRequest("error"), user_id="owner")
+        self.assertEqual(error_code(failed.exception), (502, "model_unavailable"))
+        self.assertEqual(error_code(httpx.ReadTimeout("private URL")), (504, "timeout"))
+        self.assertEqual(len(clients), 1)
+        self.assertTrue(clients[0].is_closed)
+        self.assertEqual([r["model"] for r in self.requests], ["test-model"] * 2)
 
     async def test_tool_assembly_and_second_request_use_only_committed_history(self):
         first = self.enqueue(

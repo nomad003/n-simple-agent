@@ -7,7 +7,13 @@ from typing import Protocol
 
 from ..contracts import ModelProtocolError, ToolCall, ToolResult, ToolSpec
 from ..events import MessageAdded, ToolApprovalRequested
-from .permissions import ToolApprover, ToolPolicy, needs_approval, require_approval
+from .permissions import (
+    ToolApprovalRequired,
+    ToolApprover,
+    ToolPolicy,
+    needs_approval,
+    require_approval,
+)
 from .registry import ToolRegistry
 
 
@@ -64,9 +70,13 @@ class ToolExecutor:
             await self._checkpoints.request(call, tool.spec, tool.version)
             request = ToolApprovalRequested(run_id, call)
             yield request
-            if self._approve is None and self._checkpoints.waiting:
-                raise ApprovalPaused
-            await require_approval(request, self._approve)
+            try:
+                await require_approval(request, self._approve)
+            except ToolApprovalRequired as exc:
+                # A host may have a decision only for a previous call in this run.
+                if not self._checkpoints.waiting:
+                    raise
+                raise ApprovalPaused from exc
 
         # A host callback may have swallowed cancellation while awaiting approval.
         task = asyncio.current_task()

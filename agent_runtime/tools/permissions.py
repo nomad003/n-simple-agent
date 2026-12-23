@@ -26,7 +26,7 @@ class ToolDenied(PermissionError):
 
 
 class ToolApprovalRequired(PermissionError):
-    """An approval is required, but the host has no approval handler."""
+    """No decision yet. A host approver can raise this to defer a persisted call."""
 
 
 async def needs_approval(

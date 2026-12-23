@@ -1,6 +1,6 @@
 # ai-agent-runtime-next
 
-从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 08 步：按需加载 Skills、按用户检索长期记忆。内核、离线示例和基础测试只需标准库。
+从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 09 步：CLI 与 HTTP/SSE 共用一个宿主组装入口，Telemetry 只观察执行事件。内核、离线 CLI、示例和基础测试只需标准库。
 
 ## 运行
 
@@ -14,6 +14,8 @@ python -m examples.session
 python -m examples.context
 python -m examples.chat
 python -m examples.skills_memory
+python -m examples.host
+python -m apps.cli --offline "你好"
 python -m unittest discover -s tests -v
 ```
 
@@ -24,7 +26,86 @@ python -m unittest discover -s tests -v
 - `examples.context`：比较第 5 次请求的实际模型输入和会话记录，查看历史裁剪、摘要与插件资料占用的预算。
 - `examples.chat`：用 Alice 的身份发起流式对话，重新打开文件会话继续提问，再验证 Bob 的上下文和历史独立。
 - `examples.skills_memory`：离线模型先看技能目录，写周报时才请求正文。Alice 的新会话能召回项目名，Bob 看不到它。示例在临时目录创建 SQLite 数据库，退出后删除。
-- 没有安装可选依赖时，只有 HTTP 适配器测试会跳过。
+- `examples.host`：离线模型发起记忆写入，关闭宿主后在 CLI 中重新打开提案。输入 `/approve` 或 `/reject`，再输入 `/new` 和「周报项目是什么？」比较结果。用 `/quit` 退出，查看执行追踪。所有数据仅存于临时目录。
+- 未安装可选依赖时会跳过模型 HTTP 适配器和 ASGI 集成测试。完整离线回归可先安装 `python -m pip install -e ".[http,openai]"`，不需要真实凭据。
+
+## Host：直接使用或嵌入
+
+`apps/shared/open_host` 负责模型客户端、上下文预算、会话、插件与清理。CLI 和 HTTP 都调用它提供的 `ChatRuntime`，没有独立的聊天循环。安装后 `agent-chat`、`agent-http` 分别对应 `python -m apps.cli`、`python -m apps.http`；直接嵌入 `agent_runtime` 不会启动它们。
+
+### CLI
+
+```powershell
+python -m apps.cli --offline                    # 交互模式，默认只在进程内保留会话
+$env:AGENT_SESSION_DIR = '.agent/sessions'
+$env:AGENT_TRACE_FILE = '.agent/runs.jsonl'
+$r = python -m apps.cli --offline --json '你好' | ConvertFrom-Json
+python -m apps.cli --offline --session $r.session_id '继续'
+python -m apps.cli --offline --session $r.session_id --history
+```
+
+- 默认离线模型只回显输入，不解析指令、不主动调用工具。用 `--offline` 可忽略全部 `LLM_*` 环境配置。未指定问题时进入交互模式；`/history` 查看已提交历史及待审批提案，`/resume ID` 切换会话，`/new` 开新会话，`/quit` 退出。终端输出会转义控制字符。
+- 单次调用默认流式显示，`--json` 只向标准输出写一份最终 JSON；提示和错误码写入标准错误。`--session-dir` 和 `--trace-file` 可覆盖对应环境变量。跨进程续聊和审批必须持久化会话。
+- 遇到 `waiting_approval`，先核对 `pending.name` 和 `pending.arguments`。在交互模式输入 `/approve` 或 `/reject`，或在单次调用时使用 `--session ID --approve RUN_ID CALL_ID` / `--session ID --reject RUN_ID CALL_ID`。批准只针对这次调用，下一次写入仍会暂停。退出或切换会话不会自动批准。
+
+### HTTP / SSE
+
+```powershell
+python -m pip install -e ".[http]"
+$env:AGENT_HTTP_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(32))"
+# 在继承此环境的另一个终端运行 agent-http --offline。默认监听 127.0.0.1:8110。
+$base = 'http://127.0.0.1:8110'
+$auth = @{Authorization = "Bearer $env:AGENT_HTTP_TOKEN"}
+$r = Invoke-RestMethod "$base/chat" -Method Post -Headers $auth -ContentType 'application/json' -Body '{"prompt":"hello"}'
+Invoke-RestMethod "$base/sessions/$($r.session_id)" -Headers $auth
+@{prompt='again'; session_id=$r.session_id} | ConvertTo-Json -Compress | curl.exe -N -sS "$base/chat/stream" -H "Authorization: $($auth.Authorization)" -H 'Content-Type: application/json' --data-binary '@-'
+```
+
+| 路由 | 约定 |
+| --- | --- |
+| `GET /health` | 公开存活检查，不返回配置或业务数据。 |
+| `POST /chat` | 输入 `prompt` 和可选的 `session_id`、`metadata` 对象。返回 `request_id`、`session_id`、`run_id`、`status`、`reply`、`pending`。 |
+| `POST /chat/stream` | 输入同上。SSE：`started → (context / delta / approval)* → done`。每个 `data:` 是一份 JSON。`delta` 只是预览；`done` 与 `/chat` 同结构，区分完成和等待审批。 |
+| `GET /sessions/{session_id}` | 当前分支的已完成用户消息、助手回复及待审提案；不返回原始工具结果或内部日志。 |
+| `POST /approvals/approve` | 仅接受 `{"session_id":"…","run_id":"…","call_id":"…"}`，最后一项取自 `pending.call_id`。核对原提案并续接，返回 `/chat` 同结构的 JSON，可能再次暂停。 |
+| `POST /approvals/reject` | 输入与批准相同。放弃提案，返回 `status: rejected`，不调用模型或工具。 |
+
+- 除健康检查外都需要一个 `Authorization: Bearer …`。命令行启动时必须设置 `AGENT_HTTP_TOKEN`，它对应一个本地账号 `http`，与 CLI 的 `local` 隔离。不要把同一凭据分发给不同用户。多用户嵌入时使用 `from apps.http.server import create_app`，传 `create_app(settings, tokens={token_a: "org/alice", token_b: "org/bob"}, model=model, plugins=plugins)`，让 ASGI 服务器管理 lifespan。请求体、查询参数及 `metadata` 不能指定身份或更改权限。此服务面向本地使用；对外部署需自行配置 TLS、鉴权、限流和存储保留策略。
+- POST 只接收 UTF-8 `application/json`，请求体最多 64 KiB，拒绝重复字段和未知顶层字段。本人未知会话与他人会话均为 `404`；占用中的会话、过期提案为 `409`。发送 SSE 头之前失败会返回带状态码的 JSON，例如 `{"error":"session_not_found"}`；开始后执行失败以 `error` 结束，不再发送 `done`。不会向客户端返回原始异常。
+- 每帧发送完成后才继续拉取事件。客户端断开或超时会关闭上游流并释放会话。断线不代表已提交的回复或外部写入被撤销；结果不明时先查询会话，不要自动重放。
+
+### 共享配置与追踪
+
+| 环境变量 | 默认行为 |
+| --- | --- |
+| `LLM_MODEL` / `LLM_API_KEY` / `LLM_API_BASE` | 均未设置时使用 Echo；真实模型需安装 `.[openai]` 并同时提供模型名和密钥。默认地址 `https://api.openai.com/v1`，只允许 HTTPS 或本机 HTTP。 |
+| `AGENT_SESSION_DIR` | 不设置则使用进程内会话，不自动淘汰。设置后按用户分目录保存 JSONL。 |
+| `AGENT_CONTEXT_TURNS` / `AGENT_MAX_INPUT_TOKENS` | 默认不限制候选历史轮数，`0` 不带历史。每步估算输入上限默认 119808，超限时按轮裁剪、尝试本地摘录。请根据模型窗口扣除预留输出和误差后设定。 |
+| `AGENT_MAX_STEPS` / `AGENT_TIMEOUT` | 默认每轮至多 8 次模型调用，CLI 单次操作、HTTP 读请求体和执行分别限时 120 秒。 |
+| `AGENT_SKILLS_DIR` | 默认关闭。设置后只从指定可信目录发现技能。 |
+| `AGENT_MEMORY_DB` / `AGENT_MEMORY_WRITES` | 默认关闭。指定 SQLite 文件后按用户只读召回；另设 `true` 才启用逐次审批的写入和删除。 |
+| `AGENT_TRACE_FILE` | 默认关闭。设置为独立 JSONL 路径，不能位于会话目录中或与记忆数据库同名。 |
+
+```python
+import asyncio
+from pathlib import Path
+from agent_runtime import ChatRequest
+from apps.shared import Settings, open_host
+
+
+async def main():
+    settings = Settings(trace_file=Path(".agent/runs.jsonl"))
+    async with open_host(settings) as host:  # 也可以传 model=、plugins= 注入自己的实现
+        result = await host.chat.run(ChatRequest("你好"), user_id="alice")
+        print(result.reply)
+    if host.telemetry is not None:
+        print(host.telemetry.metrics)  # 正常退出宿主时排空队列
+
+
+asyncio.run(main())
+```
+
+`plugins.telemetry.JsonlTelemetry` 只订阅事件。每对 `RunStarted` / `RunEnded` 生成一行，包含关联 ID、状态、耗时、首段增量延迟、字数、工具与审批事件计数、估算输入量。不存用户 ID、正文、metadata、工具名、调用参数或错误详情。暂停与续接沿用 `run_id`，各有独立 `request_id`；查看历史和直接拒绝不启动 Agent，不产生执行行。写入由后台任务处理，队列默认 256 行，队满计入 `dropped`，落盘失败计入 `write_errors`，不改变执行结果。追踪可能缺失，不是审批凭证或会话恢复依据；关联 ID 仍需保护。
 
 ## Skills 和 Memory：可选的外部插件
 
@@ -358,7 +439,7 @@ def build_runtime(model, confirm):
 
 1. `Tool.permission` 默认 `ALLOW`，用于已信任的低风险工具。写入类工具应显式指定 `permission=ToolPermission.REQUIRE_APPROVAL`。静态 `DENY` 不向模型暴露，运行时也拒绝执行。
 2. `Plugin.tool_policy(call)` 可同步或异步，按注册顺序检查，`DENY > REQUIRE_APPROVAL > ALLOW`。任何策略只能收紧权限，遇到拒绝即停止。策略异常或返回值类型错误时不执行。动态策略在参数校验后运行，不改变工具发现结果。
-3. 需要审批时先发出只读 `ToolApprovalRequested(run_id, call)`，下次拉取才调用宿主的 `approve_tool(request)`。只有明确返回 `True` 才能执行；监听器的返回值无效。拒绝抛出 `ToolDenied`。没有审批器时，无会话的请求抛 `ToolApprovalRequired`，带会话的请求暂停等待续接。
+3. 需要审批时先发出只读 `ToolApprovalRequested(run_id, call)`，下次拉取才调用宿主的 `approve_tool(request)`。只有明确返回 `True` 才能执行；监听器的返回值无效。拒绝抛出 `ToolDenied`。没有审批器，或审批器主动抛出 `ToolApprovalRequired` 表示尚无决定时，无会话的请求抛 `ToolApprovalRequired`，带会话的请求暂停等待续接。
 4. 宿主应按 `run_id + call.call_id` 关联用户决定，展示实际工具及参数，不要用模型文本代替批准。取消等待或在请求事件处关闭流不会启动工具。
 
 ## 可选：OpenAI 兼容模型
@@ -395,6 +476,9 @@ ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ─�
 
 | 文件 | 唯一职责 |
 | --- | --- |
+| `apps/shared/` | 宿主配置、模型和插件组装、一次性审批、对外数据投影 |
+| `apps/cli/` | 单次请求、流式终端和本地会话管理 |
+| `apps/http/` | Bearer 身份映射、请求校验、ASGI 生命周期和 JSON/SSE 传输 |
 | `agent_runtime/chat/contracts.py` | Chat 请求、续接标识、宿主上下文和响应 |
 | `agent_runtime/chat/sessions.py` | 按用户隔离内存或文件会话，管理请求期间的独占访问 |
 | `agent_runtime/chat/runtime.py` | 组合请求级插件，调用 Agent 流并投影 Chat 输出 |
@@ -419,6 +503,7 @@ ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ─�
 | `agent_runtime/runtime.py` | 对外入口、运行 ID、成功/失败/取消生命周期 |
 | `plugins/skills/` | 仅通过公共插件 API 提供技能发现、目录和受控加载工具 |
 | `plugins/memory/` | 用户隔离的 SQLite 记忆库、检索与审批写入工具 |
+| `plugins/telemetry/` | 只读事件聚合、异步 JSONL 写入和进程内计数 |
 | `examples/demo.py` | 参考宿主；具体模型、工具、显示逻辑都在内核外 |
 
 - **工具和观察者分开。** 模型只收到消息和 `ToolSpec`，看不到执行函数。工具结果回到模型；观察者返回值不参与决策。观察者同步、按注册顺序调用，慢 I/O 请自行排队。
@@ -426,9 +511,8 @@ ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ─�
 - **执行有界。** `max_steps` 是模型调用上限（默认 8）。最后一次调用不提供工具；模型仍请求工具时，执行前报错。未知工具和单次运行内重复的 `call_id` 不会执行。模型或工具异常原样抛出，取消原样传播，不自动重试。需要时间上限时由宿主使用 `asyncio.timeout()`。
 - **信任边界。** 仅挂载可信的进程内插件，不扫描目录、不执行动态配置。权限管道约束模型发起的调用，不是 Python 沙箱。观察者能看到原始消息和工具参数，接入日志时注意脱敏。外部副作用的幂等性仍由工具实现保证。
 
-## 后续顺序（尚未实现）
+## 下一步（尚未实现）
 
-1. 第 09 步：接入 CLI、HTTP/SSE、Telemetry。Trace 和 UI 不作为业务数据源。
-2. 第 10 步：Benchmark 与旧项目行为对照。每步先有独立验收，不预建空模块。
+第 10 步：Benchmark 与旧项目行为对照。每步先有独立验收，不预建空模块。
 
 设计参考：[Pi 的执行循环与扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md)、[DeepSeek Harness 的插件组合与作用域](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)。这里只采用单循环和显式组合，不复制完整框架。
