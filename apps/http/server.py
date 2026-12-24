@@ -64,7 +64,7 @@ def create_app(
     auth = Credentials(
         tokens if tokens is not None else {os.getenv("AGENT_HTTP_TOKEN", ""): "http"}
     )
-    config = settings if settings is not None else Settings.from_env()
+    config = settings if settings is not None else Settings.load(offline=model is not None)
     shared = tuple(plugins)
 
     @asynccontextmanager

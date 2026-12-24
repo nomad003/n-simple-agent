@@ -15,6 +15,8 @@ python -m examples.context
 python -m examples.chat
 python -m examples.skills_memory
 python -m examples.host
+python -m examples.coding
+python -m apps.cli --list-tools
 python -m apps.cli --offline "你好"
 python -m runtime_bench --checks-only
 python -m unittest discover -s tests -v
@@ -28,6 +30,7 @@ python -m unittest discover -s tests -v
 - `examples.chat`：用 Alice 的身份发起流式对话，重新打开文件会话继续提问，再验证 Bob 的上下文和历史独立。
 - `examples.skills_memory`：离线模型先看技能目录，写周报时才请求正文。Alice 的新会话能召回项目名，Bob 看不到它。示例在临时目录创建 SQLite 数据库，退出后删除。
 - `examples.host`：离线模型发起记忆写入，关闭宿主后在 CLI 中重新打开提案。输入 `/approve` 或 `/reject`，再输入 `/new` 和「周报项目是什么？」比较结果。用 `/quit` 退出，查看执行追踪。所有数据仅存于临时目录。
+- `examples.coding`：在临时目录里演示 `read → edit → read`。输入 `/approve` 确认修改，或 `/reject` 保留原文，输入 `/quit` 后显示文件内容并清理目录，不调用真实模型。
 - 未安装可选依赖时会跳过模型 HTTP 适配器和 ASGI 集成测试。完整离线回归可先安装 `python -m pip install -e ".[http,openai]"`，不需要真实凭据。
 
 ## Benchmark：离线验收与新旧对照
@@ -50,9 +53,60 @@ python -m runtime_bench --legacy ../ai-agent-runtime --iterations 200 --warmup 2
 
 ## Host：直接使用或嵌入
 
-`apps/shared/open_host` 负责模型客户端、上下文预算、会话、插件与清理。CLI 和 HTTP 都调用它提供的 `ChatRuntime`，没有独立的聊天循环。安装后 `agent-chat`、`agent-http` 分别对应 `python -m apps.cli`、`python -m apps.http`；直接嵌入 `agent_runtime` 不会启动它们。
+`apps.shared.open_host` 负责模型客户端、上下文预算、会话、插件与清理。CLI 和 HTTP 都调用它提供的 `ChatRuntime`，没有独立的聊天循环。安装后 `agent-chat`、`agent-http` 分别对应 `python -m apps.cli`、`python -m apps.http`；直接嵌入 `agent_runtime` 不会启动它们。
+
+### 独立模型配置
+
+CLI、HTTP 和 `examples.openai_chat` 共用 `Settings.load()`，不读取其他 Agent 的配置或登录信息。安装 `python -m pip install -e ".[openai]"` 后，准备以下两个 UTF-8 文件：
+
+1. 当前工作目录的 `agent.toml`（模板：[agent.example.toml](agent.example.toml)），只选用本地 Provider 名和上游模型 ID：
+
+```toml
+[llm]
+provider = "primary"
+model = "your-model-id"
+```
+
+2. 当前用户的 `~/.config/ai-agent-runtime-next/providers.toml`（模板：[providers.example.toml](providers.example.toml)），Windows 下 `~` 即 `$HOME`。在本机填入服务地址和密钥，文件为明文，请限制为仅当前用户可读写。不要提交或把密钥作为命令行参数。
+
+```toml
+[providers.primary]
+api = "openai-chat-completions"
+api_base = "https://api.openai.com/v1"
+api_key = ""  # 必填，填入该地址对应的密钥
+```
+
+可以增加 `[providers.other]`，在 `agent.toml` 切换 `provider` 和 `model`。地址和密钥只能配在同一个私有条目，项目不能改写地址或把凭据重定向到另一台服务器。支持 HTTPS 或本机 HTTP；地址不要包含 `/chat/completions`。`AGENT_PROVIDERS_FILE` 可指定其他私有文件。
+
+```powershell
+python -m apps.cli "你好"                         # 从当前目录加载 agent.toml
+python -m apps.cli --config ./agent.toml --json "你好"
+python -m apps.cli --offline "离线检查"            # 不打开模型配置或凭据文件
+```
+
+模型选择优先级：`--offline` → `--config 文件` → `AGENT_CONFIG` → 成组的 `LLM_*` 环境配置 → 当前目录 `agent.toml` → 离线 Echo。不会向上级目录搜索。任一非空 `LLM_MODEL`、`LLM_API_KEY` 或 `LLM_API_BASE` 会选中环境配置，缺少必填项时直接报错，不从文件补齐。显式指定的文件不存在、配置无效或缺少密钥，也不会悄悄改用其他模型。其他 `AGENT_*` 宿主设置照常生效。只在可信目录启用自动选择；嵌入时可用 `Settings.from_env()` 仅读环境变量，或直接构造 `Settings()`。
 
 ### CLI
+
+本地 `agent-chat` 默认挂载四个编程工具，Windows 为 `read, powershell, edit, write`，其他系统用 `bash` 替代 `powershell`。这与本机 Pi 的默认工具选择一致，但由 Runtime 自己实现，不读取 Pi 的设置或扩展。**退出旧进程后重新启动即可，不必修改 `agent.toml`。**
+
+```powershell
+.\.venv\Scripts\agent-chat.exe --list-tools             # 不请求模型，可加 --json
+.\.venv\Scripts\agent-chat.exe --config agent.toml      # 交互模式，输入 /tools 查看
+.\.venv\Scripts\agent-chat.exe --tools read "读 README.md 的开头"
+.\.venv\Scripts\agent-chat.exe --no-tools "纯聊天"
+```
+
+| 工具 | 参数与行为 | 本地 CLI 权限 |
+| --- | --- | --- |
+| `read` | `path`，可选 `offset`（从第 1 行开始）、`limit`。读取 UTF-8 文本，单次最多 2000 行或 50 KiB，截断提示下一次 offset。暂不发送图片。 | 工作区内普通文件直接读 |
+| `powershell` / `bash` | `command`，可选 `timeout`（秒，默认 60，上限 600，仍受宿主超时限制）。每次在启动目录开启独立进程，合并标准输出与错误，保留最后 2000 行或 50 KiB。 | 只有固定的目录查询和列表命令可直接执行，其余逐次审批 |
+| `edit` | `path`、`edits: [{oldText, newText}]`。所有匹配基于同一份原文，必须唯一且互不重叠；校验失败不做部分替换。 | 每次审批 |
+| `write` | `path`、`content`。创建父目录，新建或完整覆盖文件。与 `edit` 一样，输出最多 4 MiB。 | 每次审批 |
+
+- 交互启动时显示实际工具名，`/tools` 在本地查看说明，不消耗模型请求。`tool: NAME` 表示模型提出了调用，不表示已经完成。可以试问「当前目录是？」「列出当前目录」「读取 pyproject.toml 并说明项目名」。Windows 下 `(Get-Location).Path`、`Get-ChildItem -Name` 等完整命令可直接用；管道、重定向、追加命令等需审核。看到提案后核对全部参数，再输入 `/approve` 或 `/reject`。
+- `--tools read,edit` 只保留指定编程工具，`--no-tools` 关闭所有模型工具。两者都不会由 Skills 或 Memory 再添加工具；已配置的只读记忆召回仍可用。`AGENT_MAX_STEPS=1` 没有后续模型步可消费工具结果，因此不提供工具。CLI 的默认工具不影响 HTTP、`open_host()` 或直接嵌入的 Agent；需要时可显式传入 `plugins=[coding_plugin(root)]`（`from plugins.coding import coding_plugin`）。
+- 工作区固定为启动进程的当前目录，与 `--config` 文件路径无关。文件工具拒绝目录外路径、`..`、符号链接、Windows 连接点、硬链接、`.git`、`.agent`、`.env*` 和常见凭据文件。待审批操作不能换工作区执行。**工作区不是系统沙箱**：已批准的 Shell 命令以本机用户权限运行，能访问其他目录和网络。工作区路径和工具结果会发给模型，持久化会话也会保留调用与结果。仅在可信目录启用；敏感项目使用 `--no-tools` 或隔离环境。
 
 ```powershell
 python -m apps.cli --offline                    # 交互模式，默认只在进程内保留会话
@@ -97,7 +151,8 @@ Invoke-RestMethod "$base/sessions/$($r.session_id)" -Headers $auth
 
 | 环境变量 | 默认行为 |
 | --- | --- |
-| `LLM_MODEL` / `LLM_API_KEY` / `LLM_API_BASE` | 均未设置时使用 Echo；真实模型需安装 `.[openai]` 并同时提供模型名和密钥。默认地址 `https://api.openai.com/v1`，只允许 HTTPS 或本机 HTTP。 |
+| `AGENT_CONFIG` / `AGENT_PROVIDERS_FILE` | 分别指定模型选择文件和私有 Provider 文件。CLI 和 HTTP 都支持 `--config`。 |
+| `LLM_MODEL` / `LLM_API_KEY` / `LLM_API_BASE` | 不使用配置文件时可直接提供模型名和密钥，默认地址 `https://api.openai.com/v1`。没有配置时使用 Echo。 |
 | `AGENT_SESSION_DIR` | 不设置则使用进程内会话，不自动淘汰。设置后按用户分目录保存 JSONL。 |
 | `AGENT_CONTEXT_TURNS` / `AGENT_MAX_INPUT_TOKENS` | 默认不限制候选历史轮数，`0` 不带历史。每步估算输入上限默认 119808，超限时按轮裁剪、尝试本地摘录。请根据模型窗口扣除预留输出和误差后设定。 |
 | `AGENT_MAX_STEPS` / `AGENT_TIMEOUT` | 默认每轮至多 8 次模型调用，CLI 单次操作、HTTP 读请求体和执行分别限时 120 秒。 |
@@ -468,7 +523,7 @@ python -m pip install -e ".[openai]"
 python -m unittest discover -s tests -v
 ```
 
-适配器测试使用 `httpx.MockTransport`，不访问网络。要发起真实请求，请先在本地配置 `LLM_API_KEY` 和 `LLM_MODEL`，按需设置 `LLM_API_BASE`（默认 `https://api.openai.com/v1`，不要附加 `/chat/completions`），再运行：
+适配器测试使用 `httpx.MockTransport`，不访问网络。要发起真实请求，请先按[独立模型配置](#独立模型配置)准备文件或设置模型环境变量，再运行：
 
 ```sh
 python -m examples.openai_chat "请简短介绍一下自己"
@@ -520,6 +575,7 @@ ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ─�
 | `agent_runtime/plugins/api.py` | 插件声明、类型化订阅、钩子和清理回调注册 |
 | `agent_runtime/plugins/host.py` | 初始化、作用域隔离、冲突检测、卸载与资源释放 |
 | `agent_runtime/runtime.py` | 对外入口、运行 ID、成功/失败/取消生命周期 |
+| `plugins/coding/` | 本地 CLI 默认的文件和 Shell 工具，限制工作区、输出与审批范围 |
 | `plugins/skills/` | 仅通过公共插件 API 提供技能发现、目录和受控加载工具 |
 | `plugins/memory/` | 用户隔离的 SQLite 记忆库、检索与审批写入工具 |
 | `plugins/telemetry/` | 只读事件聚合、异步 JSONL 写入和进程内计数 |

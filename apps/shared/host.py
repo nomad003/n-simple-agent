@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -59,6 +59,7 @@ class Host:
     telemetry: JsonlTelemetry | None
     timeout: float
     _grant: ContextVar[ChatResume | None] = field(repr=False)
+    tool_specs: Callable[[str], tuple[ToolSpec, ...]] = field(repr=False)
 
     async def approve(self, user_id: str, selector: ChatResume) -> ChatResponse:
         """An explicit host decision for one owned proposal, not a run-wide grant."""
@@ -109,14 +110,15 @@ async def open_host(
         if settings.trace_file is not None:
             trace = await stack.enter_async_context(JsonlTelemetry(settings.trace_file))
 
+        def user_plugins(user_id: str) -> list[Plugin]:
+            if memory is None:
+                return []
+            return [memory_plugin(memory, user_id=user_id, allow_writes=settings.memory_writes)]
+
         def for_request(ctx: ChatContext) -> list[Plugin]:
-            local = []
+            local = user_plugins(ctx.user_id)
             if trace is not None:
-                local.append(trace.plugin(ctx))
-            if memory is not None:
-                local.append(memory_plugin(
-                    memory, user_id=ctx.user_id, allow_writes=settings.memory_writes,
-                ))
+                local.insert(0, trace.plugin(ctx))
             return local
 
         grant: ContextVar[ChatResume | None] = ContextVar("approval", default=None)
@@ -141,5 +143,12 @@ async def open_host(
             model, plugins=shared, max_steps=settings.max_steps,
             context=context, approve_tool=confirm,
         ))
+
+        def tool_specs(user_id: str) -> tuple[ToolSpec, ...]:
+            # Use the runtime's inventory, not a second hard-coded list of tool names.
+            if settings.max_steps == 1:
+                return ()
+            return agent.tool_specs(plugins=user_plugins(user_id))
+
         chat = ChatRuntime(agent, sessions=sessions, request_plugins=for_request)
-        yield Host(chat, trace, settings.timeout, grant)
+        yield Host(chat, trace, settings.timeout, grant, tool_specs)

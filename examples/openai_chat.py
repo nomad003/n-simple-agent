@@ -1,6 +1,5 @@
 """Opt-in network example: python -m examples.openai_chat '你好'."""
 import asyncio
-import os
 import sys
 from contextlib import aclosing
 
@@ -8,15 +7,19 @@ import httpx
 
 from agent_runtime import AgentRuntime, TextDelta
 from agent_runtime.providers.openai import OpenAIChatModel
+from apps.shared import Settings
 
 
 async def main(prompt: str) -> None:
+    settings = Settings.load()
+    if not settings.model:
+        raise SystemExit("Configure agent.toml or set LLM_MODEL and LLM_API_KEY.")
     async with httpx.AsyncClient(
-        base_url=os.environ.get("LLM_API_BASE", "https://api.openai.com/v1"),
-        headers={"Authorization": f"Bearer {os.environ['LLM_API_KEY']}"},
-        timeout=60,
+        base_url=settings.api_base,
+        headers={"Authorization": f"Bearer {settings.api_key}"},
+        timeout=settings.timeout,
     ) as client:
-        runtime = AgentRuntime(OpenAIChatModel(client, os.environ["LLM_MODEL"]))
+        runtime = AgentRuntime(OpenAIChatModel(client, settings.model))
         async with aclosing(runtime.stream(prompt)) as stream:
             async for event in stream:
                 if isinstance(event, TextDelta):

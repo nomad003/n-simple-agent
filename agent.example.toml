@@ -1,0 +1,4 @@
+# Copy to agent.toml in the working directory. No keys or endpoints here.
+[llm]
+provider = "primary"
+model = "your-model-id"

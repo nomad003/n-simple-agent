@@ -3,10 +3,23 @@ from __future__ import annotations
 
 import math
 import os
+import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
+
+
+class ConfigError(ValueError):
+    """A safe, actionable configuration error, never the contents of a private file."""
+
+
+def _toml(path: Path, label: str) -> dict[str, Any]:
+    try:
+        return tomllib.loads(path.expanduser().read_text(encoding="utf-8-sig"))
+    except (OSError, RuntimeError, ValueError):
+        raise ConfigError(f"cannot read {label}; check the path and TOML syntax") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +36,7 @@ class Settings:
     max_input_tokens: int = 128_000 - 8_192  # Leave space for output and estimation error.
     timeout: float = 120.0
     context_turns: int | None = None
+    provider: str = ""  # Local profile name, not part of the model ID sent upstream.
 
     def __post_init__(self) -> None:
         if bool(self.model.strip()) != bool(self.api_key.strip()):
@@ -53,6 +67,56 @@ class Settings:
                 raise ValueError("trace and memory must use different files")
             if self.session_dir is not None and trace.is_relative_to(self.session_dir.resolve()):
                 raise ValueError("put telemetry outside the session directory")
+
+    @classmethod
+    def load(
+        cls, config: str | Path | None = None, *, env: Mapping[str, str] | None = None,
+        offline: bool = False,
+    ) -> Settings:
+        """Select one complete model configuration. Never mix endpoints and keys across sources."""
+        values = os.environ if env is None else env
+        if offline:
+            return cls.from_env(values, offline=True)
+        selected = config or values.get("AGENT_CONFIG")
+        if not selected:
+            selected = Path("agent.toml")
+            llm_keys = ("LLM_MODEL", "LLM_API_BASE", "LLM_API_KEY")
+            if any(values.get(key, "").strip() for key in llm_keys) or not selected.exists():
+                return cls.from_env(values)
+
+        # A project may select a profile, but cannot redirect that profile's credentials.
+        project = _toml(Path(selected), "agent config")
+        llm = project.get("llm")
+        if (
+            project.keys() != {"llm"} or not isinstance(llm, dict)
+            or llm.keys() != {"provider", "model"}
+            or not all(isinstance(v, str) and v.strip() for v in llm.values())
+        ):
+            raise ConfigError("expected only [llm] with provider and model in agent config")
+        name = llm["provider"].strip()
+        private = values.get(
+            "AGENT_PROVIDERS_FILE", "~/.config/ai-agent-runtime-next/providers.toml",
+        )
+        profiles = _toml(Path(private), "providers.toml").get("providers")
+        profile = profiles.get(name) if isinstance(profiles, dict) else None
+        if not isinstance(profile, dict):
+            raise ConfigError("selected provider not found in providers.toml")
+        if (
+            profile.keys() != {"api", "api_base", "api_key"}
+            or profile.get("api") != "openai-chat-completions"
+            or not all(isinstance(v, str) and v.strip() for v in profile.values())
+        ):
+            raise ConfigError(
+                "providers.toml requires api='openai-chat-completions', api_base and api_key"
+            )
+        host = cls.from_env(values, offline=True)
+        try:
+            return replace(
+                host, provider=name, model=llm["model"].strip(),
+                api_base=profile["api_base"], api_key=profile["api_key"],
+            )
+        except ValueError:
+            raise ConfigError("invalid endpoint or key in providers.toml") from None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *, offline: bool = False) -> Settings:

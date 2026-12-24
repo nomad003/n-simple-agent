@@ -1,0 +1,6 @@
+# Copy to ~/.config/ai-agent-runtime-next/providers.toml, outside the project.
+# Keep this file private. Add another [providers.NAME] to switch gateways.
+[providers.primary]
+api = "openai-chat-completions"
+api_base = "https://api.openai.com/v1"
+api_key = ""

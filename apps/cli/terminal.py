@@ -4,17 +4,28 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO
 
-from agent_runtime import ChatRequest, ChatResponse, ChatResume, ChatStarted, TextDelta
-from apps.shared import Host, Settings, open_host
+from agent_runtime import (
+    ChatRequest,
+    ChatResponse,
+    ChatResume,
+    ChatStarted,
+    MessageAdded,
+    Plugin,
+    TextDelta,
+    ToolCall,
+)
+from apps.shared import ConfigError, Host, Settings, open_host
 from apps.shared.wire import error_code, pending_data, response_data, session_data
+from plugins.coding import DEFAULT_TOOLS, coding_plugin
 
-_HELP = "/new  /resume ID  /history  /approve  /reject  /help  /quit"
+_HELP = "/new  /resume ID  /history  /tools  /approve  /reject  /help  /quit"
 
 
 def _safe(text: str) -> str:
@@ -30,7 +41,19 @@ class Terminal:
         self.session_id: str | None = None
         self.pending: ChatResume | None = None
 
+    def tools(self, *, as_json: bool = False) -> None:
+        specs = self.host.tool_specs(self.user)
+        if as_json:
+            print(json.dumps({"tools": [s.name for s in specs]}), file=self.out)
+        elif not specs:
+            print("tools: (none)", file=self.out)
+        else:
+            for spec in specs:
+                print(f"{_safe(spec.name)}: {_safe(spec.description)}", file=self.out)
+
     def _review(self, proposal: dict[str, Any]) -> None:
+        if proposal["name"] in ("powershell", "bash"):
+            print("注意：命令以当前用户权限执行，不限于工作目录。", file=self.err)
         print("待审批：", _safe(json.dumps(proposal, ensure_ascii=False)), file=self.err)
         print("交互模式输入 /approve 确认，或 /reject 拒绝。", file=self.err)
 
@@ -105,6 +128,8 @@ class Terminal:
                 print("已拒绝。", file=self.out)
 
     async def interact(self, stdin: TextIO) -> None:
+        names = ", ".join(_safe(spec.name) for spec in self.host.tool_specs(self.user))
+        print(f"tools: {names or '(none)'}", file=self.err)
         print(_HELP, file=self.err)
         while True:
             print("> ", end="", file=self.err, flush=True)
@@ -118,6 +143,8 @@ class Terminal:
                 async with asyncio.timeout(self.host.timeout):
                     if text == "/new":
                         self.session_id = self.pending = None
+                    elif text == "/tools":
+                        self.tools()
                     elif text.startswith("/resume "):
                         await self.history(text.partition(" ")[2].strip())
                     elif text == "/history" and self.session_id is not None:
@@ -134,24 +161,66 @@ class Terminal:
                 print(f"error: {error_code(exc)[1]}", file=self.err)
 
 
+def _selection(value: str) -> tuple[str, ...]:
+    selected = tuple(item.strip() for item in value.split(","))
+    if len(set(selected)) != len(selected) or set(selected).difference(DEFAULT_TOOLS):
+        raise argparse.ArgumentTypeError("expected unique names from " + ",".join(DEFAULT_TOOLS))
+    return selected
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-chat", description="Interactive by default.")
     parser.add_argument("prompt", nargs="*")
-    parser.add_argument("--offline", action="store_true", help="Use the local echo model.")
+    parser.add_argument("--config", type=Path, help="Model config file (default: ./agent.toml).")
+    parser.add_argument("--offline", action="store_true", help="Ignore model config; use echo.")
     parser.add_argument("--json", action="store_true", help="One JSON result for a single action.")
     parser.add_argument("--session", help="Continue an existing local session ID.")
     parser.add_argument("--session-dir", type=Path, help="Persist chats across invocations.")
     parser.add_argument("--trace-file", type=Path, help="Append metadata-only JSONL traces.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--tools", type=_selection, metavar="NAMES",
+                           help="Use only these coding tools: " + ",".join(DEFAULT_TOOLS))
+    selection.add_argument("--no-tools", dest="tools", action="store_const", const=(),
+                           help="Disable all model tools for this invocation.")
     actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--list-tools", action="store_true", help="Show tools without a request.")
     actions.add_argument("--history", action="store_true")
     actions.add_argument("--approve", nargs=2, metavar=("RUN_ID", "CALL_ID"))
     actions.add_argument("--reject", nargs=2, metavar=("RUN_ID", "CALL_ID"))
     return parser
 
 
+def _local_plugins(
+    settings: Settings, tools: tuple[str, ...], *, progress: TextIO | None,
+) -> tuple[Plugin, ...]:
+    plugins = []
+    if tools:
+        private = os.environ.get("AGENT_PROVIDERS_FILE")
+        paths = (settings.trace_file, settings.session_dir, settings.memory_db)
+        protected = [p for p in paths if p is not None]
+        if private:
+            protected.append(Path(private).expanduser())
+        plugins.append(coding_plugin(Path.cwd(), tools=tools, protected=protected))
+    if progress is not None:
+        def observe(event: MessageAdded) -> None:
+            if isinstance(event.message, ToolCall):
+                print(f"tool: {_safe(event.message.name)}", file=progress, flush=True)
+
+        plugins.append(Plugin("terminal", setup=lambda ctx: ctx.on(MessageAdded, observe)))
+    return tuple(plugins)
+
+
 async def _run(args: argparse.Namespace, settings: Settings) -> None:
-    async with open_host(settings) as host:
+    selected = DEFAULT_TOOLS if args.tools is None else args.tools
+    if args.tools is not None:
+        # An explicit allowlist must not be widened by optional tools in the environment.
+        settings = replace(settings, skills_dir=None, memory_writes=False)
+    local = _local_plugins(settings, selected, progress=None if args.json else sys.stderr)
+    async with open_host(settings, plugins=local) as host:
         terminal = Terminal(host, "local", out=sys.stdout, err=sys.stderr)
+        if args.list_tools:
+            terminal.tools(as_json=args.json)
+            return
         terminal.session_id = args.session
         async with asyncio.timeout(host.timeout):
             if args.approve or args.reject:
@@ -178,14 +247,19 @@ def main() -> int:
     args = parser.parse_args()
     if (args.approve or args.reject or args.history) and (not args.session or args.prompt):
         parser.error("history and decisions require --session and no prompt")
-    if args.json and not (args.approve or args.reject or args.history or args.prompt):
+    if args.list_tools and (args.prompt or args.session):
+        parser.error("--list-tools takes no prompt or session")
+    one_shot = args.approve or args.reject or args.history or args.list_tools or args.prompt
+    if args.json and not one_shot:
         parser.error("--json requires a one-shot action")
     try:
-        settings = Settings.from_env(offline=args.offline)
+        settings = Settings.load(args.config, offline=args.offline or args.list_tools)
         settings = replace(
             settings, session_dir=args.session_dir or settings.session_dir,
             trace_file=args.trace_file or settings.trace_file,
         )
+    except ConfigError as exc:
+        parser.error(str(exc))
     except ValueError:
         parser.error("invalid model or host configuration; use --offline for echo")
     if args.session and settings.session_dir is None:

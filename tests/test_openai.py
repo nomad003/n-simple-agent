@@ -37,6 +37,7 @@ from agent_runtime import (
 from agent_runtime.providers.openai import OpenAIChatModel
 from apps.shared import Settings, open_host
 from apps.shared.wire import error_code
+from plugins.coding import DEFAULT_TOOLS, coding_plugin
 from plugins.memory import MemoryStore, memory_plugin
 from plugins.skills import SkillCatalog, skills_plugin
 
@@ -139,6 +140,59 @@ class OpenAIChatTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(clients), 1)
         self.assertTrue(clients[0].is_closed)
         self.assertEqual([r["model"] for r in self.requests], ["test-model"] * 2)
+
+    async def test_file_profile_routes_only_the_model_id_and_uses_the_matching_key(self):
+        with TemporaryDirectory() as directory:
+            project = Path(directory) / "agent.toml"
+            private = Path(directory) / "accounts.toml"
+            project.write_text('[llm]\nprovider="custom"\nmodel="chosen-id"', encoding="utf-8")
+            private.write_text(
+                '[providers.custom]\napi="openai-chat-completions"\n'
+                'api_base="https://example.invalid/v1"\napi_key="independent-key"',
+                encoding="utf-8",
+            )
+            settings = Settings.load(project, env={"AGENT_PROVIDERS_FILE": str(private)})
+
+        self.enqueue(choice({"content": "ok"}, "stop"), DONE)
+        client_type = httpx.AsyncClient
+
+        def handle(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer independent-key")
+            self.assertNotIn(b"independent-key", request.content)
+            return self.handle(request)
+
+        def create_client(**kwargs):
+            return client_type(transport=httpx.MockTransport(handle), **kwargs)
+
+        with patch.object(httpx, "AsyncClient", side_effect=create_client):
+            async with open_host(settings) as host:
+                result = await host.chat.run(ChatRequest("q"), user_id="local")
+        self.assertEqual(result.reply, "ok")
+        self.assertEqual(self.requests[0]["model"], "chosen-id")
+        self.assertNotIn("provider", self.requests[0])
+
+    async def test_local_coding_schemas_and_read_result_reach_the_provider(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sample.txt").write_text("first\nsecond", encoding="utf-8")
+            self.enqueue(
+                tool_delta('{"path":"sample.txt",', id="c1", name="read"),
+                tool_delta('"offset":2}'), choice({}, "tool_calls"), DONE,
+            )
+            self.enqueue(choice({"content": "done"}, "stop"), DONE)
+            model = OpenAIChatModel(self.client, "demo")
+            async with open_host(Settings(), model=model, plugins=[coding_plugin(root)]) as host:
+                result = await host.chat.run(ChatRequest("q"), user_id="local")
+        self.assertEqual(result.reply, "done")
+        first, second = self.requests
+        self.assertFalse(first["parallel_tool_calls"])
+        specs = {t["function"]["name"]: t["function"]["parameters"] for t in first["tools"]}
+        self.assertEqual(tuple(specs), DEFAULT_TOOLS)
+        self.assertFalse(specs["edit"]["properties"]["edits"]["items"]["additionalProperties"])
+        self.assertEqual(first["messages"][0]["role"], "system")
+        self.assertEqual(second["messages"][-1], {
+            "role": "tool", "tool_call_id": "c1", "content": "second",
+        })
 
     async def test_tool_assembly_and_second_request_use_only_committed_history(self):
         first = self.enqueue(

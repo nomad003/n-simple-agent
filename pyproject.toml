@@ -21,6 +21,7 @@ agent-bench = "runtime_bench.cli:main"
 
 [tool.setuptools.packages.find]
 include = [
-    "agent_runtime*", "plugins", "plugins.skills", "plugins.memory", "plugins.telemetry",
+    "agent_runtime*", "plugins", "plugins.coding", "plugins.skills", "plugins.memory",
+    "plugins.telemetry",
     "apps", "apps.shared", "apps.cli", "apps.http", "runtime_bench",
 ]

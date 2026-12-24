@@ -73,6 +73,20 @@ class HttpTests(IsolatedAsyncioTestCase):
         self.first = ToolCall("c1", "note", "one")
         self.second = ToolCall("c2", "note", "two")
 
+    async def test_http_model_does_not_receive_local_cli_tools_or_workspace(self):
+        class Inspect:
+            async def complete(self, messages, tools):
+                self.tools = tools
+                self.messages = messages
+                return Reply("ok")
+
+        model = Inspect()
+        async with client_for(self.settings, model=model) as http:
+            result = await http.post("/chat", json={"prompt": "hello"}, headers=_ALICE)
+        self.assertEqual(result.json()["reply"], "ok")
+        self.assertEqual(model.tools, ())
+        self.assertNotIn("working directory", repr(model.messages))
+
     async def test_health_is_public_and_private_routes_require_one_valid_credential(self):
         with patch.dict("os.environ", {"AGENT_HTTP_TOKEN": ""}), self.assertRaises(ValueError):
             create_app(self.settings)
@@ -91,6 +105,27 @@ class HttpTests(IsolatedAsyncioTestCase):
                 self.assertEqual((await http.post(path)).status_code, 401)
             self.assertEqual((await http.get("/sessions/test")).status_code, 401)
         self.assertFalse(self.settings.session_dir.exists())
+
+    async def test_server_loads_the_same_profile_and_skips_it_for_an_injected_model(self):
+        config = self.path / "my-agent.toml"
+        config.write_text('[llm]\nprovider="team"\nmodel="test"', encoding="utf-8")
+        private = self.path / "private.toml"
+        private.write_text(
+            '[providers.team]\napi="openai-chat-completions"\n'
+            'api_base="https://team.invalid/v1"\napi_key="for-tests"', encoding="utf-8",
+        )
+        env = {"AGENT_CONFIG": str(config), "AGENT_PROVIDERS_FILE": str(private)}
+        with patch.dict("os.environ", env), patch("apps.http.server.open_host") as start:
+            app = create_app(tokens=_TOKENS)
+            async with app.router.lifespan_context(app):
+                settings = start.call_args.args[0]
+                self.assertEqual(settings.provider, "team")
+                self.assertEqual(settings.model, "test")
+                self.assertEqual(settings.api_key, "for-tests")
+            private.unlink()
+            app = create_app(tokens=_TOKENS, model=Script(Reply("ok")))
+            async with app.router.lifespan_context(app):
+                self.assertEqual(start.call_args.args[0].api_key, "")
 
     async def test_bounded_strict_json_never_accepts_identity_or_tool_authority(self):
         async with client_for(self.settings) as http:
