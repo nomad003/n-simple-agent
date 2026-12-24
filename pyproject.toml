@@ -17,9 +17,10 @@ http = ["starlette>=0.47.2,<2", "uvicorn>=0.30,<1"]
 [project.scripts]
 agent-chat = "apps.cli:main"
 agent-http = "apps.http:main"
+agent-bench = "runtime_bench.cli:main"
 
 [tool.setuptools.packages.find]
 include = [
     "agent_runtime*", "plugins", "plugins.skills", "plugins.memory", "plugins.telemetry",
-    "apps", "apps.shared", "apps.cli", "apps.http",
+    "apps", "apps.shared", "apps.cli", "apps.http", "runtime_bench",
 ]

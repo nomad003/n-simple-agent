@@ -1,6 +1,6 @@
 # ai-agent-runtime-next
 
-从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，不导入旧项目。第 09 步：CLI 与 HTTP/SSE 共用一个宿主组装入口，Telemetry 只观察执行事件。内核、离线 CLI、示例和基础测试只需标准库。
+从零搭建的 Python 3.11+ Agent 运行时。与 `ai-agent-runtime` 独立，内核和宿主都不导入旧项目。第 10 步：提供可复现的离线基准与新旧行为对照。内核、离线 CLI、基准工具和基础测试只需标准库。
 
 ## 运行
 
@@ -16,6 +16,7 @@ python -m examples.chat
 python -m examples.skills_memory
 python -m examples.host
 python -m apps.cli --offline "你好"
+python -m runtime_bench --checks-only
 python -m unittest discover -s tests -v
 ```
 
@@ -28,6 +29,24 @@ python -m unittest discover -s tests -v
 - `examples.skills_memory`：离线模型先看技能目录，写周报时才请求正文。Alice 的新会话能召回项目名，Bob 看不到它。示例在临时目录创建 SQLite 数据库，退出后删除。
 - `examples.host`：离线模型发起记忆写入，关闭宿主后在 CLI 中重新打开提案。输入 `/approve` 或 `/reject`，再输入 `/new` 和「周报项目是什么？」比较结果。用 `/quit` 退出，查看执行追踪。所有数据仅存于临时目录。
 - 未安装可选依赖时会跳过模型 HTTP 适配器和 ASGI 集成测试。完整离线回归可先安装 `python -m pip install -e ".[http,openai]"`，不需要真实凭据。
+
+## Benchmark：离线验收与新旧对照
+
+```sh
+# 不需要旧项目；安装 wheel 后也可以用 agent-bench 代替 python -m runtime_bench
+python -m runtime_bench --checks-only
+python -m runtime_bench --iterations 100 --warmup 10 --repeat 3 --concurrency 8
+
+# 可选：只传入自己信任的 agents-runtime 0.4.0 源码目录，会在子进程中执行它
+python -m runtime_bench --legacy ../ai-agent-runtime --checks-only
+python -m runtime_bench --legacy ../ai-agent-runtime --iterations 200 --warmup 20 --repeat 6 --concurrency 8 --json
+```
+
+- **行为**：13 项检查覆盖 Agent 流、工具回流、观察者与模型异常、取消和提前关闭，以及 Chat 最终回复、用户隔离、历史窗口、Token 预算、重启审批、防重与损坏尾行恢复。只用临时会话，不读取业务数据或模型环境配置。
+- **性能**：对照直接 `AgentRuntime.stream()`，分别跑直接回复和一次工具往返。独立进程交替测量两版，报告首次导入到首轮完成、首段文本和总延迟的 p50/p95、吞吐量、独立批次的 Python 分配峰值及执行路径。每个计时批次都校验回复和实际调用次数。**不包含真实推理、网络、HTTP 或磁盘会话开销。**
+- **结果**：`--json` 输出版本化报告，可用于 CI。退出码 `0` 表示新版通过且评测正常，`1` 表示新版行为不符合约定或有检查异常，`2` 表示参数、环境或计时批次无效。旧版与新约定的差异单独列出，不以耗时阈值判定成败。
+
+本机两种 Python 版本都测得新版通过 13/13、旧版按新约定通过 10/13。详见[对照结果、适用范围与复现方法](docs/benchmarks/README.md)及对应 JSON 报告。
 
 ## Host：直接使用或嵌入
 
@@ -504,6 +523,7 @@ ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ─�
 | `plugins/skills/` | 仅通过公共插件 API 提供技能发现、目录和受控加载工具 |
 | `plugins/memory/` | 用户隔离的 SQLite 记忆库、检索与审批写入工具 |
 | `plugins/telemetry/` | 只读事件聚合、异步 JSONL 写入和进程内计数 |
+| `runtime_bench/` | 标准库离线评测，显式加载可选旧版对照，不参与任何业务请求 |
 | `examples/demo.py` | 参考宿主；具体模型、工具、显示逻辑都在内核外 |
 
 - **工具和观察者分开。** 模型只收到消息和 `ToolSpec`，看不到执行函数。工具结果回到模型；观察者返回值不参与决策。观察者同步、按注册顺序调用，慢 I/O 请自行排队。
@@ -511,8 +531,8 @@ ChatRuntime.run() → ChatRuntime.stream() → 选取会话与请求插件 ─�
 - **执行有界。** `max_steps` 是模型调用上限（默认 8）。最后一次调用不提供工具；模型仍请求工具时，执行前报错。未知工具和单次运行内重复的 `call_id` 不会执行。模型或工具异常原样抛出，取消原样传播，不自动重试。需要时间上限时由宿主使用 `asyncio.timeout()`。
 - **信任边界。** 仅挂载可信的进程内插件，不扫描目录、不执行动态配置。权限管道约束模型发起的调用，不是 Python 沙箱。观察者能看到原始消息和工具参数，接入日志时注意脱敏。外部副作用的幂等性仍由工具实现保证。
 
-## 下一步（尚未实现）
+## 验收边界
 
-第 10 步：Benchmark 与旧项目行为对照。每步先有独立验收，不预建空模块。
+离线基准验证运行时机制，不评价模型智能，也不保证不同供应商的工具调用兼容性、数据库事务或外部副作用恰好一次。变更执行链时，先跑行为检查，再在同一台机器和解释器上复测性能；不要依据跨机器的绝对耗时作回归判断。
 
 设计参考：[Pi 的执行循环与扩展](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md)、[DeepSeek Harness 的插件组合与作用域](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)。这里只采用单循环和显式组合，不复制完整框架。

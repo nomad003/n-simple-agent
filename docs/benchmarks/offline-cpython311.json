@@ -1,0 +1,656 @@
+{
+  "schema_version": 1,
+  "ok": true,
+  "harness_sha256": "c8cf7b6a1fdd1fc3e4843e9c22a484ce34057e223cfee09e0f32c5539fcb5129",
+  "environment": {
+    "python": "3.11.15",
+    "implementation": "CPython",
+    "os": "Windows",
+    "machine": "AMD64",
+    "logical_cpus": 20
+  },
+  "settings": {
+    "iterations": 200,
+    "warmup": 20,
+    "repeat": 6,
+    "concurrency": 8
+  },
+  "targets": {
+    "next": {
+      "project": {
+        "name": "ai-agent-runtime-next",
+        "version": "0.1.0",
+        "revision": "4fba353131cc836af1b0c1efe04210fd33edf83f",
+        "source": "checkout",
+        "dependencies": [],
+        "runtime_package": "agent_runtime",
+        "runtime_files": 30,
+        "runtime_lines": 2742,
+        "packages": {
+          "agent_runtime": {
+            "files": 30,
+            "lines": 2742
+          },
+          "apps": {
+            "files": 13,
+            "lines": 865
+          },
+          "plugins": {
+            "files": 11,
+            "lines": 581
+          }
+        },
+        "adapter_lines": 157,
+        "source_sha256": "9e6d5eb840d615f5efc95fa9fafbfd52e275920c558e90a07930dd4600a90fa6"
+      },
+      "behavior": {
+        "stream": {
+          "passed": true,
+          "status": "completed",
+          "reply": "answer: runtime-000000",
+          "deltas": [
+            "answer: ",
+            "runtime-000000"
+          ],
+          "model_calls": 1,
+          "executions": 0
+        },
+        "tool": {
+          "passed": true,
+          "status": "completed",
+          "reply": "answer: 000000-emitnur",
+          "deltas": [
+            "answer: ",
+            "000000-emitnur"
+          ],
+          "model_calls": 2,
+          "executions": 1
+        },
+        "observer_error": {
+          "passed": true,
+          "observer_called": true,
+          "status": "completed"
+        },
+        "model_error": {
+          "passed": true,
+          "propagated": true,
+          "status": "failed",
+          "provider_closed": 1
+        },
+        "task_cancel": {
+          "passed": true,
+          "interrupted": true,
+          "closed_at_return": true,
+          "closed_within_64_yields": true,
+          "deltas": 1
+        },
+        "early_close": {
+          "passed": true,
+          "interrupted": true,
+          "closed_at_return": true,
+          "closed_within_64_yields": true,
+          "deltas": 1
+        },
+        "final_reply": {
+          "passed": true,
+          "reply": "committed",
+          "persisted": "committed"
+        },
+        "owner_isolation": {
+          "passed": true,
+          "foreign_denied": true
+        },
+        "history_window": {
+          "passed": true,
+          "restored_messages": 4,
+          "history_messages": 8,
+          "model_dialogue": [
+            "third",
+            "answer: third",
+            "fourth"
+          ]
+        },
+        "input_budget": {
+          "passed": true,
+          "restored_messages": 4,
+          "history_messages": 8,
+          "model_dialogue": [
+            "second",
+            "answer: second",
+            "third",
+            "answer: third",
+            "fourth"
+          ]
+        },
+        "approve_once": {
+          "passed": true,
+          "status": "completed",
+          "resubmit": "conflict",
+          "executions": [
+            0,
+            1,
+            1
+          ],
+          "model_calls": 2
+        },
+        "reject": {
+          "passed": true,
+          "status": "rejected",
+          "resubmit": "conflict",
+          "executions": [
+            0,
+            0,
+            0
+          ],
+          "model_calls": 1
+        },
+        "torn_tail": {
+          "first_reopen": 2,
+          "append_status": "completed",
+          "passed": true,
+          "second_reopen": "ok",
+          "history_messages": 4
+        }
+      },
+      "startup_ms": {
+        "median": 52.911150000000006,
+        "trials": [
+          55.5666,
+          52.4168,
+          51.0117,
+          53.4055,
+          56.7014,
+          51.6851
+        ]
+      },
+      "timings": {
+        "reply/1": {
+          "requests": 1200,
+          "elapsed_ns": 72936000,
+          "first_us": {
+            "p50": 42.2,
+            "p95": 51.7
+          },
+          "total_us": {
+            "p50": 58.2,
+            "p95": 71.4
+          },
+          "requests_per_s": 16452.78,
+          "peak_batch_bytes": 11334.0,
+          "peak_active": 1,
+          "model_calls": 1200,
+          "executions": 0,
+          "trial_elapsed_ns": [
+            13224100,
+            11378500,
+            11755800,
+            12601000,
+            12294000,
+            11682600
+          ],
+          "trial_p50_us": [
+            60.9,
+            55.35,
+            56.1,
+            60.65,
+            58.8,
+            56.4
+          ]
+        },
+        "reply/8": {
+          "requests": 1200,
+          "elapsed_ns": 68558800,
+          "first_us": {
+            "p50": 425.25,
+            "p95": 499.0
+          },
+          "total_us": {
+            "p50": 441.05,
+            "p95": 517.0
+          },
+          "requests_per_s": 17503.22,
+          "peak_batch_bytes": 68247.0,
+          "peak_active": 8,
+          "model_calls": 1200,
+          "executions": 0,
+          "trial_elapsed_ns": [
+            11783600,
+            11110800,
+            10824400,
+            11462900,
+            12374500,
+            11002600
+          ],
+          "trial_p50_us": [
+            457.75,
+            424.6,
+            422.6,
+            446.8,
+            455.85,
+            424.65
+          ]
+        },
+        "tool/1": {
+          "requests": 1200,
+          "elapsed_ns": 142442100,
+          "first_us": {
+            "p50": 92.4,
+            "p95": 104.8
+          },
+          "total_us": {
+            "p50": 114.8,
+            "p95": 128.5
+          },
+          "requests_per_s": 8424.48,
+          "peak_batch_bytes": 14777.0,
+          "peak_active": 1,
+          "model_calls": 2400,
+          "executions": 1200,
+          "trial_elapsed_ns": [
+            24199000,
+            23288900,
+            23703700,
+            23788800,
+            23769500,
+            23692200
+          ],
+          "trial_p50_us": [
+            118.9,
+            113.65,
+            115.4,
+            113.75,
+            113.9,
+            115.1
+          ]
+        },
+        "tool/8": {
+          "requests": 1200,
+          "elapsed_ns": 129969700,
+          "first_us": {
+            "p50": 819.05,
+            "p95": 900.9
+          },
+          "total_us": {
+            "p50": 840.6,
+            "p95": 924.2
+          },
+          "requests_per_s": 9232.92,
+          "peak_batch_bytes": 86620.0,
+          "peak_active": 8,
+          "model_calls": 2400,
+          "executions": 1200,
+          "trial_elapsed_ns": [
+            21519700,
+            20961100,
+            21658400,
+            22058200,
+            21209900,
+            22562400
+          ],
+          "trial_p50_us": [
+            838.6,
+            827.2,
+            838.15,
+            855.9,
+            834.5,
+            880.1
+          ]
+        }
+      },
+      "paths": {
+        "reply/1": {
+          "runtime_modules": 9,
+          "events": [
+            "RunStarted",
+            "UserMessage",
+            "TextDelta",
+            "TextDelta",
+            "Reply",
+            "RunEnded"
+          ]
+        },
+        "tool/1": {
+          "runtime_modules": 14,
+          "events": [
+            "RunStarted",
+            "UserMessage",
+            "ToolCall",
+            "ToolResult",
+            "TextDelta",
+            "TextDelta",
+            "Reply",
+            "RunEnded"
+          ]
+        }
+      }
+    },
+    "legacy": {
+      "project": {
+        "name": "agents-runtime",
+        "version": "0.4.0",
+        "revision": "72f0ba3f421e9548873172541a5d2d87590d72a1",
+        "source": "checkout",
+        "dependencies": [
+          "httpx>=0.24"
+        ],
+        "runtime_package": "runtime",
+        "runtime_files": 216,
+        "runtime_lines": 32277,
+        "packages": {
+          "runtime": {
+            "files": 216,
+            "lines": 32277
+          },
+          "standalone": {
+            "files": 34,
+            "lines": 6791
+          },
+          "telemetry": {
+            "files": 6,
+            "lines": 577
+          }
+        },
+        "adapter_lines": 202,
+        "source_sha256": "3392ef3d1dd0c32f160eaddaecfd72cce02bf86e4b80064d3d18aba5d47aade2"
+      },
+      "behavior": {
+        "stream": {
+          "passed": true,
+          "status": "completed",
+          "reply": "answer: runtime-000000",
+          "deltas": [
+            "answer: ",
+            "runtime-000000"
+          ],
+          "model_calls": 1,
+          "executions": 0
+        },
+        "tool": {
+          "passed": true,
+          "status": "completed",
+          "reply": "answer: 000000-emitnur",
+          "deltas": [
+            "answer: ",
+            "000000-emitnur"
+          ],
+          "model_calls": 2,
+          "executions": 1
+        },
+        "observer_error": {
+          "passed": true,
+          "observer_called": true,
+          "status": "completed"
+        },
+        "model_error": {
+          "passed": true,
+          "propagated": true,
+          "status": "failed",
+          "provider_closed": 1
+        },
+        "task_cancel": {
+          "passed": true,
+          "interrupted": true,
+          "closed_at_return": true,
+          "closed_within_64_yields": true,
+          "deltas": 1
+        },
+        "early_close": {
+          "passed": false,
+          "interrupted": true,
+          "closed_at_return": false,
+          "closed_within_64_yields": true,
+          "deltas": 1
+        },
+        "final_reply": {
+          "passed": false,
+          "reply": "draft",
+          "persisted": "draft"
+        },
+        "owner_isolation": {
+          "passed": true,
+          "foreign_denied": true
+        },
+        "history_window": {
+          "passed": true,
+          "restored_messages": 4,
+          "history_messages": 8,
+          "model_dialogue": [
+            "third",
+            "answer: third",
+            "fourth"
+          ]
+        },
+        "input_budget": {
+          "passed": true,
+          "restored_messages": 4,
+          "history_messages": 8,
+          "model_dialogue": [
+            "second",
+            "answer: second",
+            "third",
+            "answer: third",
+            "fourth"
+          ]
+        },
+        "approve_once": {
+          "passed": true,
+          "status": "completed",
+          "resubmit": "failed",
+          "executions": [
+            0,
+            1,
+            1
+          ],
+          "model_calls": 2
+        },
+        "reject": {
+          "passed": true,
+          "status": "completed",
+          "resubmit": "failed",
+          "executions": [
+            0,
+            0,
+            0
+          ],
+          "model_calls": 1
+        },
+        "torn_tail": {
+          "first_reopen": 2,
+          "append_status": "completed",
+          "passed": false,
+          "second_reopen": "SessionLogCorrupted"
+        }
+      },
+      "startup_ms": {
+        "median": 324.7193,
+        "trials": [
+          322.1522,
+          327.2864,
+          335.9145,
+          316.9633,
+          320.5784,
+          329.5082
+        ]
+      },
+      "timings": {
+        "reply/1": {
+          "requests": 1200,
+          "elapsed_ns": 2864489700,
+          "first_us": {
+            "p50": 1015.25,
+            "p95": 1165.0
+          },
+          "total_us": {
+            "p50": 2341.75,
+            "p95": 2605.6
+          },
+          "requests_per_s": 418.92,
+          "peak_batch_bytes": 77832.5,
+          "peak_active": 1,
+          "model_calls": 1200,
+          "executions": 0,
+          "trial_elapsed_ns": [
+            475154000,
+            479347600,
+            476138300,
+            474816300,
+            487907100,
+            471126400
+          ],
+          "trial_p50_us": [
+            2332.85,
+            2346.8,
+            2334.75,
+            2336.3,
+            2392.55,
+            2323.5
+          ]
+        },
+        "reply/8": {
+          "requests": 1200,
+          "elapsed_ns": 2915497700,
+          "first_us": {
+            "p50": 17586.05,
+            "p95": 20183.2
+          },
+          "total_us": {
+            "p50": 18925.1,
+            "p95": 21986.9
+          },
+          "requests_per_s": 411.59,
+          "peak_batch_bytes": 236672.0,
+          "peak_active": 8,
+          "model_calls": 1200,
+          "executions": 0,
+          "trial_elapsed_ns": [
+            476602500,
+            489987100,
+            508062900,
+            472605600,
+            472243700,
+            495995900
+          ],
+          "trial_p50_us": [
+            18798.25,
+            19245.3,
+            19284.25,
+            18841.85,
+            18790.7,
+            18985.1
+          ]
+        },
+        "tool/1": {
+          "requests": 1200,
+          "elapsed_ns": 7145565100,
+          "first_us": {
+            "p50": 4333.8,
+            "p95": 4882.3
+          },
+          "total_us": {
+            "p50": 5840.1,
+            "p95": 6567.4
+          },
+          "requests_per_s": 167.94,
+          "peak_batch_bytes": 115949.0,
+          "peak_active": 1,
+          "model_calls": 2400,
+          "executions": 1200,
+          "trial_elapsed_ns": [
+            1184459000,
+            1178403300,
+            1218917900,
+            1172498100,
+            1167976800,
+            1223310000
+          ],
+          "trial_p50_us": [
+            5839.45,
+            5840.45,
+            5888.95,
+            5806.8,
+            5803.05,
+            5884.15
+          ]
+        },
+        "tool/8": {
+          "requests": 1200,
+          "elapsed_ns": 7749204600,
+          "first_us": {
+            "p50": 48265.0,
+            "p95": 57459.5
+          },
+          "total_us": {
+            "p50": 49945.2,
+            "p95": 59216.7
+          },
+          "requests_per_s": 154.85,
+          "peak_batch_bytes": 413545.0,
+          "peak_active": 8,
+          "model_calls": 2400,
+          "executions": 1200,
+          "trial_elapsed_ns": [
+            1280791700,
+            1331046800,
+            1320323800,
+            1254705700,
+            1258329800,
+            1304006800
+          ],
+          "trial_p50_us": [
+            49472.0,
+            52077.7,
+            51465.05,
+            49289.75,
+            49551.7,
+            50360.5
+          ]
+        }
+      },
+      "paths": {
+        "reply/1": {
+          "runtime_modules": 59,
+          "events": [
+            "agent.start",
+            "turn.start",
+            "message.start",
+            "message.update",
+            "message.update",
+            "message.end",
+            "turn.end",
+            "agent.end"
+          ]
+        },
+        "tool/1": {
+          "runtime_modules": 77,
+          "events": [
+            "agent.start",
+            "turn.start",
+            "message.start",
+            "message.end",
+            "tool_execution.start",
+            "tool_execution.end",
+            "turn.end",
+            "turn.start",
+            "message.start",
+            "message.update",
+            "message.update",
+            "message.end",
+            "turn.end",
+            "agent.end"
+          ]
+        }
+      }
+    }
+  },
+  "legacy_over_next_p50": {
+    "reply/1": 40.236,
+    "reply/8": 42.909,
+    "tool/1": 50.872,
+    "tool/8": 59.416
+  },
+  "different_checks": [
+    "early_close",
+    "final_reply",
+    "torn_tail"
+  ]
+}
