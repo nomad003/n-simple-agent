@@ -294,6 +294,52 @@ class HttpTests(IsolatedAsyncioTestCase):
             self.assertEqual(events[-1][1], plain.json())
             self.assertNotIn("private", partial.text)
 
+    async def test_progress_keeps_sse_and_json_alive_beyond_the_idle_limit(self):
+        class Streaming:
+            async def stream(self, messages, tools):
+                for chunk in ("long", " ", "report", "!"):
+                    await asyncio.sleep(0.065)
+                    yield TextChunk(chunk)
+                yield Reply("long report!")
+
+        async with client_for(Settings(timeout=0.2), model=Streaming()) as http:
+            plain, streamed = await asyncio.gather(*(
+                http.post(path, headers=_ALICE, json={"prompt": "q"})
+                for path in ("/chat", "/chat/stream")
+            ))
+        self.assertEqual(plain.status_code, 200)
+        self.assertEqual(plain.json()["reply"], "long report!")
+        events = frames(streamed)
+        self.assertEqual(events[-1][0], "done")
+        self.assertEqual(events[-1][1]["reply"], "long report!")
+        self.assertEqual([k for k, _ in events].count("delta"), 4)
+
+    async def test_stalled_sse_send_is_bounded_and_never_retries_the_stalled_socket(self):
+        closed = asyncio.Event()
+        attempts = []
+
+        class Streaming:
+            async def stream(self, messages, tools):
+                try:
+                    yield TextChunk("preview")
+                    yield Reply("must not commit")
+                finally:
+                    closed.set()
+
+        async def blocked(message):
+            body = message.get("body", b"")
+            if body.startswith(b"event: delta"):
+                attempts.append("delta")
+                await asyncio.Event().wait()
+            elif body.startswith((b"event: error", b"event: done")):
+                attempts.append("unexpected")
+
+        app = create_app(Settings(timeout=0.1), tokens=_TOKENS, model=Streaming())
+        async with app.router.lifespan_context(app):
+            await self._request(app, "/chat/stream", asyncio.Event(), blocked)
+        self.assertEqual(attempts, ["delta"])
+        self.assertTrue(closed.is_set())
+
     async def test_deadline_interrupts_pending_provider_and_frees_chat(self):
         closed = asyncio.Event()
 

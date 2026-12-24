@@ -93,11 +93,16 @@ python -m apps.cli --offline "离线检查"            # 不打开模型配置�
 ```powershell
 .\.venv\Scripts\agent-chat.exe --list-tools             # 不请求模型，可加 --json
 .\.venv\Scripts\agent-chat.exe --config agent.toml      # 交互模式，输入 /tools 查看
+.\.venv\Scripts\agent-chat.exe --config agent.toml --timeout 300  # 可连续等待 5 分钟无新进展
+.\.venv\Scripts\agent-chat.exe --config agent.toml --auto-approve  # 本次启动的编程工具免确认
+.\.venv\Scripts\agent-chat.exe --auto-approve --tools read,edit,write  # 不开放 Shell
 .\.venv\Scripts\agent-chat.exe --tools read "读 README.md 的开头"
 .\.venv\Scripts\agent-chat.exe --no-tools "纯聊天"
 ```
 
-| 工具 | 参数与行为 | 本地 CLI 权限 |
+`--auto-approve` 仅对本次 CLI 进程中新发起的编程工具调用生效，包括交互和单次请求。它不增加工具，不自动消费旧提案，不改变记忆写入、其他插件策略或 HTTP 的审批规则。省略该参数即恢复下表默认值。**启用 Shell 时，模型可直接以当前用户权限执行任意命令，访问工作区外文件和网络。** 只在可信或隔离环境中使用；只需改文件时建议配合 `--tools read,edit,write`。
+
+| 工具 | 参数与行为 | 本地 CLI 默认权限 |
 | --- | --- | --- |
 | `read` | `path`，可选 `offset`（从第 1 行开始）、`limit`。读取 UTF-8 文本，单次最多 2000 行或 50 KiB，截断提示下一次 offset。暂不发送图片。 | 工作区内普通文件直接读 |
 | `powershell` / `bash` | `command`，可选 `timeout`（秒，默认 60，上限 600，仍受宿主超时限制）。每次在启动目录开启独立进程，合并标准输出与错误，保留最后 2000 行或 50 KiB。 | 只有固定的目录查询和列表命令可直接执行，其余逐次审批 |
@@ -119,7 +124,19 @@ python -m apps.cli --offline --session $r.session_id --history
 
 - 默认离线模型只回显输入，不解析指令、不主动调用工具。用 `--offline` 可忽略全部 `LLM_*` 环境配置。未指定问题时进入交互模式；`/history` 查看已提交历史及待审批提案，`/resume ID` 切换会话，`/new` 开新会话，`/quit` 退出。终端输出会转义控制字符。
 - 单次调用默认流式显示，`--json` 只向标准输出写一份最终 JSON；提示和错误码写入标准错误。`--session-dir` 和 `--trace-file` 可覆盖对应环境变量。跨进程续聊和审批必须持久化会话。
-- 遇到 `waiting_approval`，先核对 `pending.name` 和 `pending.arguments`。在交互模式输入 `/approve` 或 `/reject`，或在单次调用时使用 `--session ID --approve RUN_ID CALL_ID` / `--session ID --reject RUN_ID CALL_ID`。批准只针对这次调用，下一次写入仍会暂停。退出或切换会话不会自动批准。
+- 遇到 `waiting_approval`，先核对 `pending.name` 和 `pending.arguments`。在交互模式输入 `/approve` 或 `/reject`，或在单次调用时使用 `--session ID --approve RUN_ID CALL_ID` / `--session ID --reject RUN_ID CALL_ID`。`--approve` 只批准这一次调用，与启动参数 `--auto-approve` 不同。退出或切换会话不会自动批准。
+
+### 长报告与超时
+
+CLI 和 HTTP 不再默认按整轮 120 秒截断。`--timeout 300`（同 `--idle-timeout 300`）表示每次等待下一条 Chat 事件最多 300 秒，不是最多生成 300 秒。新文本、下一次模型调用前的上下文统计、审批等都会重新开始计时。模型首段、推理、工具参数生成和工具执行期间若没有 Chat 事件，仍可能超时；网络心跳不算 Chat 进展。若需要总时限，另加 `--turn-timeout 1800`，两个限制先到者生效。
+
+```powershell
+# CLI：原启动命令同样可用；为长时间推理留出更多空闲时间
+.\.venv\Scripts\agent-chat.exe --config agent.toml --timeout 300 --session-dir .agent/sessions
+```
+
+- 交互、单次 `--json`、HTTP JSON/SSE 和批准后的续接共用相同计时规则。每次续接重新计时，等待用户输入或审批期间不计时。CLI 参数优先于对应环境变量；均以正数秒为单位。
+- 出错时 CLI 在新行显示错误，不会把已显示的预览拼成成功回复或自动重试。可用 `/history` 核对已提交的历史。要接着写，请把中断前最后几行和目标章节贴给模型；已执行的写入不会因超时撤销，请先核对结果。
 
 ### HTTP / SSE
 
@@ -155,7 +172,9 @@ Invoke-RestMethod "$base/sessions/$($r.session_id)" -Headers $auth
 | `LLM_MODEL` / `LLM_API_KEY` / `LLM_API_BASE` | 不使用配置文件时可直接提供模型名和密钥，默认地址 `https://api.openai.com/v1`。没有配置时使用 Echo。 |
 | `AGENT_SESSION_DIR` | 不设置则使用进程内会话，不自动淘汰。设置后按用户分目录保存 JSONL。 |
 | `AGENT_CONTEXT_TURNS` / `AGENT_MAX_INPUT_TOKENS` | 默认不限制候选历史轮数，`0` 不带历史。每步估算输入上限默认 119808，超限时按轮裁剪、尝试本地摘录。请根据模型窗口扣除预留输出和误差后设定。 |
-| `AGENT_MAX_STEPS` / `AGENT_TIMEOUT` | 默认每轮至多 8 次模型调用，CLI 单次操作、HTTP 读请求体和执行分别限时 120 秒。 |
+| `AGENT_MAX_STEPS` | 默认每轮至多 8 次模型调用。 |
+| `AGENT_TIMEOUT` | 默认 120 秒。等待下一条 Chat 事件、上游网络 I/O、HTTP 读取请求体、单次响应写入、历史查询和拒绝操作分别受限。CLI 可传 `--timeout`。 |
+| `AGENT_TURN_TIMEOUT` | 默认不设整轮总时限。设置后从本次 Chat 请求开始计时，不随输出刷新；CLI 可传 `--turn-timeout`。 |
 | `AGENT_SKILLS_DIR` | 默认关闭。设置后只从指定可信目录发现技能。 |
 | `AGENT_MEMORY_DB` / `AGENT_MEMORY_WRITES` | 默认关闭。指定 SQLite 文件后按用户只读召回；另设 `true` 才启用逐次审批的写入和删除。 |
 | `AGENT_TRACE_FILE` | 默认关闭。设置为独立 JSONL 路径，不能位于会话目录中或与记忆数据库同名。 |

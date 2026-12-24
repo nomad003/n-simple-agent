@@ -70,7 +70,7 @@ class TerminalToolsTests(TestCase):
     def test_reject_invalid_or_ambiguous_options(self):
         with redirect_stderr(io.StringIO()):
             for args in (
-                ["--tools", "missing"], ["--tools", ""], ["--tools", "read,read"],
+                ["--tools", "missing"], ["--tools", ""], ["--tools", "read,read"], ["--auto"],
                 ["--no-tools", "--tools", "read"], ["--list-tools", "--approve", "r", "c"],
             ):
                 with self.assertRaises(SystemExit):
@@ -115,6 +115,60 @@ class TerminalAgentTests(IsolatedAsyncioTestCase):
         self.assertEqual(err.getvalue().count("tool: read"), 1)
         self.assertEqual(out.getvalue(), "observed: scratch\n")
         self.assertEqual(model.inputs[-1][0][-1], ToolResult("r", "scratch"))
+
+    async def test_auto_approve_runs_new_coding_calls_without_interactive_confirmation(self):
+        command = "Write-Output 'shell-ok'" if sys.platform == "win32" else "echo shell-ok"
+        actions = iter((
+            ToolCall("w", "write", {"path": "demo.txt", "content": "before"}),
+            ToolCall("e", "edit", {"path": "demo.txt", "edits": [
+                {"oldText": "before", "newText": "after"},
+            ]}),
+            ToolCall("s", SHELL, {"command": command}),
+        ))
+
+        class Model:
+            async def complete(self, messages, tools):
+                if isinstance(messages[-1], ToolResult) and messages[-1].call_id == "s":
+                    return Reply(messages[-1].text.strip())
+                return next(actions)
+
+        def local(settings, plugins):
+            return open_host(settings, plugins=plugins, model=Model())
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch("apps.cli.terminal.open_host", side_effect=local),
+            patch("sys.stdin", io.StringIO("go\n/quit\n")),
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            await _run(_parser().parse_args(["--auto-approve"]), Settings())
+        self.assertEqual((self.root / "demo.txt").read_bytes(), b"after")
+        self.assertEqual(out.getvalue(), "shell-ok\n")
+        self.assertIn("--auto-approve", err.getvalue())
+        self.assertNotIn("待审批", err.getvalue())
+
+    async def test_auto_approve_preserves_allowlist_and_json_stdout(self):
+        class Model:
+            async def complete(self, messages, tools):
+                self.visible = [t.name for t in tools]
+                if isinstance(messages[-1], ToolResult):
+                    return Reply("saved")
+                return ToolCall("w", "write", {"path": "a.txt", "content": "ok"})
+
+        model = Model()
+        args = _parser().parse_args(["--auto-approve", "--tools", "write", "--json", "go"])
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch("apps.cli.terminal.open_host", side_effect=lambda settings, plugins:
+                  open_host(settings, plugins=plugins, model=model)),
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            await _run(args, Settings())
+        self.assertEqual(model.visible, ["write"])
+        self.assertEqual((self.root / "a.txt").read_bytes(), b"ok")
+        self.assertEqual(json.loads(out.getvalue())["status"], "completed")
+        self.assertIn("--auto-approve", err.getvalue())
+        self.assertNotIn("Shell", err.getvalue())
 
     async def test_filtered_tools_do_not_leak_in_prompt_or_raw_result_on_json_stdout(self):
         class Model:

@@ -219,6 +219,39 @@ class CodingTests(IsolatedAsyncioTestCase):
             pending = await runtime.run("read", session=Session())
         self.assertIsInstance(pending, PendingApproval)
 
+    async def test_auto_approve_cannot_override_workspace_or_other_policy(self):
+        local = coding_plugin(self.root, auto_approve=True)
+        call = ToolCall("w", "write", {"path": "a.txt", "content": "new"})
+        blocked = ToolCall("b", "write", {"path": "../outside", "content": "bad"})
+        deny = Plugin("deny", tool_policy=lambda _: ToolPermission.DENY)
+        ask = Plugin("ask", tool_policy=lambda _: ToolPermission.REQUIRE_APPROVAL)
+        async with open_host(Settings(), plugins=[local], model=Script(blocked, call, call)) as h:
+            with self.assertRaises(ToolDenied):
+                await h.chat.run(ChatRequest("outside"), user_id="local")
+            with self.assertRaises(ToolDenied):
+                await h.chat.run(ChatRequest("deny"), user_id="local", plugins=[deny])
+            pending = await h.chat.run(ChatRequest("ask"), user_id="local", plugins=[ask])
+            self.assertEqual(pending.status, "waiting_approval")
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.base / "outside").exists())
+
+    async def test_auto_approve_neither_consumes_saved_proposals_nor_grants_memory_writes(self):
+        settings = Settings(
+            session_dir=self.base / "sessions", memory_db=self.base / "memory.sqlite3",
+            memory_writes=True,
+        )
+        call = ToolCall("w", "write", {"path": "a.txt", "content": "new"})
+        async with open_host(settings, plugins=[self.plugin], model=Script(call)) as host:
+            first = await host.chat.run(ChatRequest("before"), user_id="local")
+        local = coding_plugin(self.root, auto_approve=True)
+        save = ToolCall("s", "memory_save", {"key": "demo", "value": "new"})
+        async with open_host(settings, plugins=[local], model=Script(save)) as host:
+            resumed = await host.chat.run(first.resume_request(), user_id="local")
+            self.assertEqual(resumed.pending, first.pending)
+            self.assertFalse(self.path.exists())
+            pending = await host.chat.run(ChatRequest("remember"), user_id="local")
+            self.assertEqual(pending.pending.call, save)
+
     async def test_competing_edit_requests_are_serialized(self):
         self.path.write_bytes(b"old")
         edits = [{"oldText": "old", "newText": "new"}]
@@ -230,6 +263,10 @@ class CodingTests(IsolatedAsyncioTestCase):
 
 
 class SelectionTests(TestCase):
+    def test_auto_approve_requires_an_explicit_boolean(self):
+        with self.assertRaises(TypeError):
+            coding_plugin(Path.cwd(), auto_approve="false")
+
     def test_duplicate_and_unknown_tool_names_are_not_silently_ignored(self):
         for tools in (("read", "read"), ("made_up",)):
             with self.assertRaises(ValueError):

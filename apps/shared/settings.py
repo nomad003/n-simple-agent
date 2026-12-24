@@ -37,6 +37,7 @@ class Settings:
     timeout: float = 120.0
     context_turns: int | None = None
     provider: str = ""  # Local profile name, not part of the model ID sent upstream.
+    turn_timeout: float | None = None  # Optional wall-clock ceiling, independent of idle time.
 
     def __post_init__(self) -> None:
         if bool(self.model.strip()) != bool(self.api_key.strip()):
@@ -54,7 +55,11 @@ class Settings:
         ):
             raise ValueError("LLM_API_BASE must be HTTPS or a local HTTP endpoint")
         if not math.isfinite(self.timeout) or self.timeout <= 0:
-            raise ValueError("AGENT_TIMEOUT must be finite and positive")
+            raise ConfigError("--timeout / AGENT_TIMEOUT must be finite and positive")
+        if self.turn_timeout is not None and (
+            not math.isfinite(self.turn_timeout) or self.turn_timeout <= 0
+        ):
+            raise ConfigError("--turn-timeout / AGENT_TURN_TIMEOUT must be finite and positive")
         if self.max_steps < 1 or self.max_input_tokens < 1:
             raise ValueError("invalid step or input limit")
         if self.context_turns is not None and self.context_turns < 0:
@@ -134,6 +139,7 @@ class Settings:
         if base and not model:
             raise ValueError("LLM_API_BASE requires LLM_MODEL and LLM_API_KEY")
         turns = values.get("AGENT_CONTEXT_TURNS")
+        turn_timeout = values.get("AGENT_TURN_TIMEOUT")
         defaults = cls()
         return cls(
             model=model,
@@ -147,5 +153,6 @@ class Settings:
             max_steps=int(values.get("AGENT_MAX_STEPS", defaults.max_steps)),
             max_input_tokens=int(values.get("AGENT_MAX_INPUT_TOKENS", defaults.max_input_tokens)),
             timeout=float(values.get("AGENT_TIMEOUT", defaults.timeout)),
+            turn_timeout=float(turn_timeout) if turn_timeout else None,
             context_turns=int(turns) if turns else None,
         )

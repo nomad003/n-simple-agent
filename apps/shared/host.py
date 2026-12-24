@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterable
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from agent_runtime import (
     AgentRuntime,
     ChatContext,
+    ChatEvent,
+    ChatPluginFactory,
+    ChatRequest,
     ChatResponse,
     ChatResume,
     ChatRuntime,
@@ -51,6 +54,59 @@ class EchoModel:
         yield TextChunk("[echo] ")
         yield TextChunk(last.text)
         yield Reply("[echo] " + last.text)
+
+
+class ChatTimeout(TimeoutError):
+    """A host deadline, distinct from a timeout raised by a provider or tool."""
+
+    def __init__(self, seconds: float, *, total: bool) -> None:
+        self.seconds = seconds
+        self.total = total
+        super().__init__("turn deadline exceeded" if total else "chat stream stalled")
+
+
+class _TimedChat(ChatRuntime):
+    """Apply host limits to pulls only. Inherited run() and approvals consume this same stream."""
+
+    def __init__(self, agent: AgentRuntime, settings: Settings, plugins: ChatPluginFactory) -> None:
+        sessions = ChatSessions(settings.session_dir, context_turns=settings.context_turns)
+        super().__init__(agent, sessions=sessions, request_plugins=plugins)
+        self._idle = settings.timeout
+        self._total = settings.turn_timeout
+
+    async def stream(
+        self, request: ChatRequest | ChatResume, *, user_id: str, plugins: Iterable[Plugin] = (),
+    ) -> AsyncGenerator[ChatEvent, None]:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        source = super().stream(request, user_id=user_id, plugins=plugins)
+        async with aclosing(source):
+            while True:
+                now = loop.time()
+                deadline = now + self._idle
+                limit = self._idle
+                total = False
+                if self._total is not None and started + self._total <= deadline:
+                    total = True
+                    limit = self._total
+                    deadline = started + limit
+                    if deadline <= now:
+                        raise ChatTimeout(limit, total=True)
+                timer = asyncio.timeout_at(deadline)
+                try:
+                    async with timer:
+                        event = await anext(source, None)
+                except TimeoutError as exc:
+                    if not timer.expired():
+                        raise  # Preserve a provider's or tool's own TimeoutError.
+                    raise ChatTimeout(limit, total=total) from exc
+                if event is None:
+                    return
+                # No timer may cancel a consumer while it processes an event. A committed
+                # response is final even if the consumer takes a long time to read EOF.
+                yield event
+                if isinstance(event, ChatResponse):
+                    return
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +190,6 @@ async def open_host(
             grant.set(None)
             return True
 
-        sessions = ChatSessions(settings.session_dir, context_turns=settings.context_turns)
         context = ContextBuilder(
             ContextBudget(settings.max_input_tokens),
             summarize=extractive_summary,
@@ -150,5 +205,5 @@ async def open_host(
                 return ()
             return agent.tool_specs(plugins=user_plugins(user_id))
 
-        chat = ChatRuntime(agent, sessions=sessions, request_plugins=for_request)
+        chat = _TimedChat(agent, settings, for_request)
         yield Host(chat, trace, settings.timeout, grant, tool_specs)

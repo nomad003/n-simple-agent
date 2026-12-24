@@ -62,28 +62,32 @@ _WRITE = ToolSpec("write", "Create or overwrite a UTF-8 file, creating parent di
 
 def coding_plugin(
     root: str | Path, *, tools: Iterable[str] = DEFAULT_TOOLS, protected: Iterable[Path] = (),
+    auto_approve: bool = False,
 ) -> Plugin:
-    """Bind paths, shell and pending approvals to one local workspace."""
+    """Bind one workspace. Preauthorization only changes this plugin's own defaults."""
+    if type(auto_approve) is not bool:
+        raise TypeError("auto_approve must be a boolean")
     enabled = tuple(tools)
     if len(set(enabled)) != len(enabled) or set(enabled).difference(DEFAULT_TOOLS):
         raise ValueError("unknown or duplicate coding tool")
     workspace = Workspace(root, protected)
     executable = shell.executable()
     version = workspace.version
-    review = ToolPermission.REQUIRE_APPROVAL
+    # Other policies can still demand approval or deny a preauthorized operation.
+    changes = ToolPermission.ALLOW if auto_approve else ToolPermission.REQUIRE_APPROVAL
     available = {
         "read": Tool(_READ, workspace.read, version=version),
         shell.SHELL: Tool(_SHELL, partial(shell.execute, workspace, executable),
                           version=f"{version}:{executable}"),
-        "edit": Tool(_EDIT, partial(workspace.mutate, "edit"), review, version=version),
-        "write": Tool(_WRITE, partial(workspace.mutate, "write"), review, version=version),
+        "edit": Tool(_EDIT, partial(workspace.mutate, "edit"), changes, version=version),
+        "write": Tool(_WRITE, partial(workspace.mutate, "write"), changes, version=version),
     }
 
     def policy(call: ToolCall) -> ToolPermission:
         if call.name in enabled:
             if call.name == shell.SHELL:
                 if shell.inspection(call.arguments["command"]) is None:
-                    return review
+                    return changes
             else:
                 workspace.path(call.arguments["path"])  # Refuse invalid paths before approval.
         return ToolPermission.ALLOW
